@@ -426,6 +426,25 @@ namespace WarpMarkers
         return f;
     }
 
+    // Where a source time lands in the warped render, in seconds: mapFrame inside the
+    // markers; before the first or after the last marker the slope of the whole marker
+    // span goes on (a downbeat 40 ms before the start of a take played 1.2x slower is 48 ms
+    // before it). Fewer than 2 markers, or no usable span: the time unchanged. Card 96f2fb35.
+    inline double mapSecToDst (const std::vector<Marker>& m, double srcSec, double sampleRate)
+    {
+        if (m.size() < 2 || ! std::isfinite (srcSec) || ! (sampleRate > 0.0))
+            return srcSec;
+        const double sSpan = (double) (m.back().srcFrame - m.front().srcFrame), dSpan = (double) (m.back().dstFrame - m.front().dstFrame);
+        if (! (sSpan > 0.0) || ! (dSpan > 0.0))
+            return srcSec;
+        const double f = srcSec * sampleRate;
+        if (f < (double) m.front().srcFrame)
+            return ((double) m.front().dstFrame + (f - (double) m.front().srcFrame) * dSpan / sSpan) / sampleRate;
+        if (f > (double) m.back().srcFrame)
+            return ((double) m.back().dstFrame + (f - (double) m.back().srcFrame) * dSpan / sSpan) / sampleRate;
+        return (double) mapFrame (m, (std::int64_t) std::llround (f), true) / sampleRate;
+    }
+
     // Apply warp renders only the S/E section: the source crop [cropStart, cropEnd) mapped
     // through the markers to the warped output [dstStart, dstEnd), clamped to [0, outLength].
     // Returns false when the mapped section is empty.

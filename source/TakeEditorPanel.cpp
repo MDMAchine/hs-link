@@ -1,6 +1,7 @@
 // HOT-STEP LINK -- TakeEditorPanel.cpp
 // Copyright (C) 2026 A&E Concepts. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "TakeEditorPanel.h"
+#include "TakeStretch.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -222,6 +223,25 @@ namespace TakeEditorMath
         // is a point that function gives back unchanged.
         const double beat = sampleRate * 60.0 / grid.bpm, origin = grid.downbeatSec * sampleRate;
         return (juce::int64) std::llround (origin + k * beat);
+    }
+
+    std::vector<juce::int64> gridLineFrames (const Grid& grid, double sampleRate, juce::int64 length, double stepBeats)
+    {
+        std::vector<juce::int64> out;
+        if (! gridUsable (grid, sampleRate) || length <= 0 || ! (stepBeats > 0.0) || ! std::isfinite (stepBeats))
+            return out;
+        // The first line at or after frame 0: the step count below the downbeat, then walk up.
+        const double stepFrames = sampleRate * 60.0 / grid.bpm * stepBeats;
+        double k = std::floor (-(grid.downbeatSec * sampleRate) / stepFrames) * stepBeats;
+        for (int guard = 0; guard < 4000000; ++guard, k += stepBeats)
+        {
+            const auto f = beatFrame (grid, sampleRate, k);
+            if (f >= length)
+                break;
+            if (f >= 0 && (out.empty() || f > out.back()))
+                out.push_back (f);
+        }
+        return out;
     }
 
     juce::int64 snapCropPoint (juce::int64 frame, juce::int64 other, bool movedEnd, const Grid& grid, double sampleRate,
@@ -1054,6 +1074,10 @@ TakeEditorPanel::TakeEditorPanel()
     addAndMakeVisible (playButton);
     addAndMakeVisible (stopButton);
     addAndMakeVisible (loopButton);
+    abButton.setClickingTogglesState (true);
+    abButton.setTooltip ("A/B (Ctrl+B): lit = B, the untouched take at the same spot, level-matched to the edit. Play turns it back to A.");
+    abButton.onClick = [this] { showCompare (abButton.getToggleState()); if (onAuditionCompare) onAuditionCompare (abButton.getToggleState()); };
+    addAndMakeVisible (abButton);
     // Phase 2: loop length jump and manual grid resolution, in the middle of the zoom row.
     loopHalfButton.setTooltip ("Halve the loop length; the loop start stays.");
     loopDoubleButton.setTooltip ("Double the loop length; the loop start stays. Off when it would run past the end of the take.");
@@ -1081,10 +1105,38 @@ TakeEditorPanel::TakeEditorPanel()
     warpHostButton.onClick = [this] { warpToHost(); };
     warpResetButton.setTooltip ("Put every warp marker back where it was placed automatically.");
     warpResetButton.onClick = [this] { resetMarkers(); };
-    applyWarpButton.setTooltip ("Make a new take with the warp rendered in (pitch kept), tagged with the tempo it now plays at. This take is not changed.");
+    applyWarpButton.setTooltip ("Make a new take with the warp rendered in (pitch kept), tagged with the tempo it now plays at. Only the part between the two handles (S/E) is kept; audio outside them is left out. This take is not changed.");
     applyWarpButton.setComponentID ("pink");
     applyWarpButton.onClick = [this] { applyWarp(); };
     for (auto* b : { (juce::Button*) &warpButton, (juce::Button*) &warpHostButton, (juce::Button*) &warpResetButton, (juce::Button*) &applyWarpButton })
+        addAndMakeVisible (*b);
+    // Slicing (slice 4c): the SLICE toggle puts the warp lane in slice mode (click adds a marker,
+    // drag moves it, Alt + click removes it), Sens filters the detected onsets, Export slices
+    // writes one file per slice (new takes, or the WAV files only).
+    sliceButton.setClickingTogglesState (true);
+    sliceButton.setTooltip ("Slice mode: the warp lane places slice markers. Click adds one, drag moves it, Alt + click removes it. The markers start from the transients found in the take.");
+    sliceButton.onClick = [this] { sliceModeChanged(); };
+    sliceSensBox.setSliderStyle (juce::Slider::LinearBar);
+    sliceSensBox.setRange (0.0, 100.0, 1.0);
+    sliceSensBox.setValue (SliceMarkers::kDefaultSens * 100.0, juce::dontSendNotification);
+    sliceSensBox.setTextValueSuffix ("% sens");
+    sliceSensBox.setTextBoxIsEditable (true);
+    sliceSensBox.setColour (juce::Slider::trackColourId, juce::Colours::transparentBlack);
+    sliceSensBox.setTooltip ("Slice sensitivity: more of the detected transients become markers as it goes up. Markers you placed or moved stay.");
+    sliceSensBox.onDragStart = [this] { beginGesture(); };
+    sliceSensBox.onDragEnd = [this] { endGesture(); };
+    sliceSensBox.onValueChange = [this] { setSliceSens (sliceSensBox.getValue() / 100.0); };
+    sliceBeatButton.setTooltip ("Slice on the beat grid: replaces the slice markers with a pinned marker on every beat line of the take's grid (the hand grid if set, else the measured one). One undo step.");
+    sliceBarButton.setTooltip ("Slice on the beat grid: replaces the slice markers with a pinned marker on every bar line (every 4th beat from the downbeat). One undo step.");
+    sliceBeatButton.onClick = [this] { sliceByGrid (1.0); };
+    sliceBarButton.onClick = [this] { sliceByGrid ((double) TakeEditorMath::kBeatsPerBar); };
+    sliceWavButton.setClickingTogglesState (true);
+    sliceWavButton.setTooltip ("On: write the slice files only (next to the derived takes) and do not list them as takes. Off: list every slice as a new take.");
+    sliceExportButton.setTooltip ("Make one file per slice from the take's slice markers, with the take's gain and reverse and a 2 ms fade at both ends of each.");
+    sliceExportButton.setComponentID ("pink");
+    sliceExportButton.onClick = [this] { exportSlices(); };
+    for (auto* b : { (juce::Component*) &sliceButton, (juce::Component*) &sliceSensBox, (juce::Component*) &sliceBeatButton, (juce::Component*) &sliceBarButton,
+                     (juce::Component*) &sliceWavButton, (juce::Component*) &sliceExportButton })
         addAndMakeVisible (*b);
     // R3: marker selection and quantize (their own row under the warp row).
     warpSelLoopButton.setTooltip ("Select every warp marker inside the loop. Click a marker to select it, Shift + click to add or remove one, drag a box in the marker lane to select several.");
@@ -1292,7 +1344,7 @@ void TakeEditorPanel::styleLcdValues()
         l->setJustificationType (juce::Justification::centredRight);
         l->setMinimumHorizontalScale (1.0f);
     }
-    for (juce::Slider* sl : std::initializer_list<juce::Slider*> { &fadeInBox, &fadeOutBox, &xfadeBox, &gainBox, &gridResBox, &quantizeStrengthBox, &repeatsBox })
+    for (juce::Slider* sl : std::initializer_list<juce::Slider*> { &fadeInBox, &fadeOutBox, &xfadeBox, &gainBox, &gridResBox, &quantizeStrengthBox, &repeatsBox, &sliceSensBox })
     {
         sl->setColour (juce::Slider::textBoxBackgroundColourId, clear);
         sl->setColour (juce::Slider::textBoxOutlineColourId, clear);
@@ -1307,10 +1359,16 @@ void TakeEditorPanel::styleLcdValues()
 // R4 undo
 #if defined (HSLINK_TEST_HOOKS)
 std::atomic<bool> TakeEditorPanel::testNormOff { false }, TakeEditorPanel::testLevelNotInUndo { false }, TakeEditorPanel::testOldLevelLayout { false };
+std::atomic<int> TakeEditorPanel::testSliceMutant { 0 };
+static int sliceMutant() { return TakeEditorPanel::testSliceMutant.load(); }
+#else
+static constexpr int sliceMutant() { return 0; }
 #endif
 
 bool TakeEditorPanel::UndoSnapshot::sameEdit (const UndoSnapshot& o) const
 {
+    if (! SliceMarkers::sameState (slices, o.slices))
+        return false;
     if (cropStart != o.cropStart || cropEnd != o.cropEnd || loopStart != o.loopStart || loopEnd != o.loopEnd
         || gridEdit != o.gridEdit || markersEdited != o.markersEdited || warpTagBpm != o.warpTagBpm
         || markers.size() != o.markers.size()
@@ -1341,6 +1399,8 @@ TakeEditorPanel::UndoSnapshot TakeEditorPanel::takeSnapshot() const
     s.loopXfadeMs = take.edit.loopXfadeMs;
     s.gainDb = take.edit.gainDb;
     s.reverse = take.edit.reverse;
+    if (sliceMutant() != 1)
+        s.slices = slices;
     return s;
 }
 
@@ -1348,6 +1408,8 @@ void TakeEditorPanel::beginGesture()
 {
     if (restoring || ! opened)
         return;
+    if (! autoWarpOpening)
+        autoWarpPending = false; // the user got there first: no automatic warp over their edit
     gestureBefore = takeSnapshot();
     gestureOpen = true;
 }
@@ -1364,6 +1426,7 @@ void TakeEditorPanel::endGesture()
         undoStack.erase (undoStack.begin());
     redoStack.clear();
     storeWarp();
+    storeSlices();
     refreshButtons();
 }
 
@@ -1373,6 +1436,18 @@ void TakeEditorPanel::storeWarp()
         return;
     const bool any = markersEdited || warpTagBpm > 0.0 || WarpMarkers::movedCount (warpMarkers) > 0;
     onSetWarp (take.temp, any ? warpMarkers : std::vector<WarpMarkers::Marker> {}, any && markersEdited, any ? warpTagBpm : 0.0);
+}
+
+std::string TakeEditorPanel::slicesTextOf (const SliceMarkers::State& st) const
+{
+    return SliceMarkers::sameState (st, SliceMarkers::State {}) ? std::string() : SliceMarkers::encode (st);
+}
+
+void TakeEditorPanel::storeSlices()
+{
+    if (! onSetSlices || ! opened || sliceMutant() == 2)
+        return;
+    onSetSlices (take.temp, slicesTextOf (slices));
 }
 
 void TakeEditorPanel::clearHistory()
@@ -1468,8 +1543,11 @@ void TakeEditorPanel::restoreSnapshot (const UndoSnapshot& s)
     gridBpmField.setText (TakeEditorMath::gridBpmText (take.grid.bpm), juce::dontSendNotification);
     if (! waiting)
         resultHeld = false;
+    slices = s.slices;
+    sliceSensBox.setValue (slices.sens * 100.0, juce::dontSendNotification);
     writeEdit();
     storeWarp();
+    storeSlices();
     refreshTexts();
     refreshButtons();
     repaint();
@@ -1529,6 +1607,16 @@ bool TakeEditorPanel::keyPressed (const juce::KeyPress& k)
         redo();
         return true;
     }
+#if defined (HSLINK_TEST_HOOKS)
+    const bool abKeyOff = abMutantForTest.load() == 1;
+#else
+    const bool abKeyOff = false;
+#endif
+    if ((c == 'B' || c == 'b') && ! m.isShiftDown() && ! abKeyOff)
+    {
+        toggleCompare();
+        return true;
+    }
     return false;
 }
 
@@ -1579,6 +1667,29 @@ void TakeEditorPanel::warpToHost()
     refreshButtons();
     repaint();
     sendAuditionWarp();
+}
+
+void TakeEditorPanel::maybeAutoWarpOnOpen()
+{
+    // Waits until the take's length (header) and its measurement are both in; either may
+    // come last. Below medium confidence the take stays Raw, as AUTO-WARP itself does.
+    if (! autoWarpPending || ! opened || waiting || length <= 0 || ! (sampleRate > 0.0))
+        return;
+    // No fire-time look at warpBuilt: the editor builds grid markers of its own while it
+    // draws, which says nothing about the user. Pending is set only for a take that opened
+    // with no warp of its own and cleared by the first user gesture (beginGesture).
+    bool certain = take.tempo.level >= TempoMeasure::Level::medium && TakeEdit::gridUsable (take.tempo.bpm, take.tempo.downbeatSec);
+#if defined (HSLINK_TEST_HOOKS)
+    if (testAutoOpenNoGate.load())
+        certain = true; // teeth: no confidence gate
+#endif
+    if (! certain)
+        return; // not measured yet, or too unsure: stay pending, markers untouched
+    autoWarpPending = false;
+    ++autoWarpOpenCalls;
+    autoWarpOpening = true;
+    autoWarp();
+    autoWarpOpening = false;
 }
 
 int TakeEditorPanel::autoWarp()
@@ -1884,8 +1995,34 @@ void TakeEditorPanel::setPlayhead (juce::int64 frame)
         repaint (newX - 6, top, 13, h);
 }
 
+void TakeEditorPanel::toggleCompare()
+{
+    const bool on = ! abButton.getToggleState();
+    showCompare (on);
+    if (onAuditionCompare)
+        onAuditionCompare (on);
+}
+
+void TakeEditorPanel::showCompare (bool on)
+{
+    compareShown = on ? 1 : 0;
+    abButton.setToggleState (on, juce::dontSendNotification);
+    abButton.setButtonText (on ? "B: Orig" : "A: Edit");
+}
+
 void TakeEditorPanel::refreshAudition()
 {
+#if defined (HSLINK_TEST_HOOKS)
+    const bool abSyncOff = abMutantForTest.load() == 2;
+#else
+    const bool abSyncOff = false;
+#endif
+    if (onAuditionComparing && ! abSyncOff)
+    {
+        const int cmp = onAuditionComparing() ? 1 : 0; // play() turns A/B off in the processor
+        if (cmp != compareShown)
+            showCompare (cmp == 1);
+    }
     const int state = onAuditionState ? onAuditionState() : 0;
     if (state == auditionShown)
         return;
@@ -1937,6 +2074,9 @@ std::atomic<bool> TakeEditorPanel::testNoTimeout { false };
 std::atomic<bool> TakeEditorPanel::testKeepExpiredTicket { false };
 std::atomic<bool> TakeEditorPanel::testNoFocusGrab { false };
 std::atomic<bool> TakeEditorPanel::testOpenWipesWarp { false };
+std::atomic<bool> TakeEditorPanel::testAutoOpenIgnoresMode { false };
+std::atomic<bool> TakeEditorPanel::testAutoOpenNoGate { false };
+std::atomic<bool> TakeEditorPanel::testAutoOpenOverStored { false };
 std::atomic<bool> TakeEditorPanel::testUndoClearedOnOpen { false };
 std::atomic<bool> TakeEditorPanel::testNoCtrlCharMap { false };
 std::atomic<bool> TakeEditorPanel::testClockAtClick { false };
@@ -2269,7 +2409,32 @@ void TakeEditorPanel::open (const Take& t)
 #endif
     warpBuilt = ! warpMarkers.empty();
     markersEdited = t.warpMarkersEdited;
+    {
+        // Card 30374d77 step 2: Auto-Warp mode, and the take has no warp of its own yet.
+        bool want = autoWarpMode;
+        bool ownWarp = ! t.warpMarkers.empty() || t.warpMarkersEdited;
+#if defined (HSLINK_TEST_HOOKS)
+        if (testAutoOpenIgnoresMode.load())
+            want = true; // teeth: Raw mode still auto-warps
+        if (testAutoOpenOverStored.load())
+            ownWarp = false; // teeth: a stored warp is overwritten
+#endif
+        autoWarpPending = want && ! ownWarp;
+    }
     warpTagBpm = t.warpTagBpm;
+    slices = SliceMarkers::State {};
+    if (! t.slicesText.empty() && sliceMutant() != 3)
+        if (! SliceMarkers::decode (t.slicesText, slices))
+            slices = SliceMarkers::State {}; // stored text that does not decode: no slices
+    sliceSensBox.setValue (slices.sens * 100.0, juce::dontSendNotification);
+    onsetList.clear(); // slicing: the detection belongs to the take shown
+    onsetsReady = onsetsStarted = false;
+    seenOnsetGen = detectRuns = 0;
+    sliceDrag = -1;
+    sliceCapArmed = exportingSlices = false;
+    sliceArmedCount = 0;
+    sliceButton.setToggleState (false, juce::dontSendNotification);
+    sliceWavButton.setToggleState (false, juce::dontSendNotification);
     warpDrag = -1;
     warpSelSrc.clear();
     warpBoxX0 = warpBoxX1 = -1;
@@ -2348,6 +2513,10 @@ void TakeEditorPanel::close (bool restore)
         onSetWarp (take.temp, openedWarp.warpMarkers, openedWarp.warpMarkersEdited, openedWarp.warpTagBpm);
     else
         storeWarp();
+    if (restore && onSetSlices && sliceMutant() != 4)
+        onSetSlices (take.temp, openedWarp.slicesText); // Cancel: the take's slices as opened
+    else
+        storeSlices();
     if (restore && onSetEdit && ! TakeEditorMath::teMutant (TakeEditorMath::mutCancelKeeps))
         onSetEdit (take.temp, openedEdit);
     auditionStop();
@@ -2429,6 +2598,7 @@ void TakeEditorPanel::tick()
                 // C3d: POS needs the rate; resized() ran from open() while it was still 0.
                 playheadValue.setText (TakeEditorMath::playheadText (juce::jmax ((juce::int64) 0, playheadFrame), sampleRate, take.grid), juce::dontSendNotification);
                 playheadValue.setVisible (playheadValue.getText().isNotEmpty());
+                maybeAutoWarpOnOpen(); // card 30374d77 step 2
             }
             if (g == 2 && done != nullptr)
             {
@@ -2455,6 +2625,28 @@ void TakeEditorPanel::tick()
             }
         }
     }
+    if (shared != nullptr && onsetsStarted && ! onsetsReady)
+    {
+        // Slicing: the detection ran on the pool thread; its list is cached for the take.
+        const int og = shared->onsetGen.load();
+        if (og >= 2 && og != seenOnsetGen)
+        {
+            seenOnsetGen = og;
+            if (og == 2)
+            {
+                {
+                    const std::lock_guard<std::mutex> lk (shared->lock);
+                    onsetList = shared->onsets;
+                }
+                onsetsReady = true;
+                applyOnsets();
+            }
+            else
+                setResult ("Could not find transients in this take", toneFailed);
+            refreshButtons();
+            repaint();
+        }
+    }
     if (dragging != TakeEditorMath::handleNone && writePending
         && nowMs() - lastWriteMs >= (juce::uint32) kWriteEveryMs)
         writeEdit();
@@ -2476,7 +2668,10 @@ void TakeEditorPanel::tick()
         if (onReport && onReport (waitTicket, r) && r.ticket == waitTicket
             && (! matchByName || r.sourceName == take.name))
         {
-            showReport (r);
+            if (exportingSlices)
+                showSliceReport (r);
+            else
+                showReport (r);
         }
         else if (waiting)
         {
@@ -2494,6 +2689,7 @@ void TakeEditorPanel::tick()
                 // No report and no job: it was dropped, or the plugin is closing.
                 waiting = false;
                 waitTicket = 0;
+                exportingSlices = false;
                 setResult (droppedText(), toneFailed);
                 refreshButtons();
             }
@@ -2512,7 +2708,7 @@ void TakeEditorPanel::tick()
 #else
                 const bool noTimeout = false;
 #endif
-                if (runSeen && ! noTimeout && nowMs() - waitStartMs >= (juce::uint32) kApplyTimeoutMs)
+                if (runSeen && ! noTimeout && ! exportingSlices && nowMs() - waitStartMs >= (juce::uint32) kApplyTimeoutMs) // a slice export is one render per slice: no 30 s cut-off
                 {
                     waiting = false;
                     if (! keepExpiredTicket)
@@ -2531,6 +2727,13 @@ TakeEditorMath::View TakeEditorPanel::view() const
     if (TakeEditorMath::teMutant (TakeEditorMath::mutZoomWhole))
         return TakeEditorMath::wholeTake (length, waveArea.getWidth());
     return TakeEditorMath::zoomedView (length, waveArea.getWidth(), zoom, viewStart);
+}
+
+TakeEditorMath::View TakeEditorPanel::sliceView() const
+{
+    if (sliceMutant() == 11)
+        return TakeEditorMath::wholeTake (length, waveArea.getWidth()); // teeth: slice gestures ignore the zoom
+    return view();
 }
 
 bool TakeEditorPanel::gripShown (juce::int64 frame) const
@@ -2979,6 +3182,27 @@ void TakeEditorPanel::mouseDown (const juce::MouseEvent& e)
             }
         }
     }
+    if (warpLane.contains (e.getPosition()) && sliceMode())
+    {
+        // Slice mode: the lane places slice markers instead of warp markers. A click on a
+        // flag takes it (Alt + click removes it); a click on empty lane adds a pinned marker.
+        sliceDrag = -1;
+        if (leftOnly (e.mods) && length > 0)
+        {
+            const int hit = sliceMarkerAt (e.getPosition());
+            if (e.mods.isAltDown())
+                removeSlice (hit);
+            else if (hit >= 0)
+            {
+                sliceDrag = hit;
+                sliceDownX = e.getPosition().x;
+                sliceMoved = false;
+            }
+            else
+                addSliceAt (frameAtX (sliceView(), (double) e.position.x - waveArea.getX()));
+        }
+        return;
+    }
     if (warpLane.contains (e.getPosition()))
     {
         // The warp lane: a left press takes the marker under the pointer. Nothing else here.
@@ -3083,6 +3307,16 @@ void TakeEditorPanel::mouseDrag (const juce::MouseEvent& e)
         }
         return;
     }
+    if (sliceDrag >= 0)
+    {
+        // A press that stays inside a few pixels is a click (it auditions the slice on release),
+        // not a drag: the marker does not budge until the pointer has really moved.
+        if (! sliceMoved && std::abs (e.getPosition().x - sliceDownX) < kSliceClickPx)
+            return;
+        sliceMoved = true;
+        sliceDragMove (sliceDrag, frameAtX (sliceView(), (double) e.position.x - waveArea.getX()));
+        return;
+    }
     if (warpBoxX0 >= 0)
     {
         warpBoxX1 = juce::jlimit (warpLane.getX(), warpLane.getRight(), e.getPosition().x);
@@ -3169,6 +3403,8 @@ void TakeEditorPanel::loopBodyMoveTo (juce::int64 pointerFrame)
 
 void TakeEditorPanel::mouseUp (const juce::MouseEvent&)
 {
+    if (sliceDrag >= 0)
+        sliceReleased (sliceDrag, sliceMoved);
     releaseDrag();
 }
 
@@ -3176,6 +3412,7 @@ void TakeEditorPanel::releaseDrag()
 {
     overviewDrag = false;
     gridDragFrame = -1;
+    sliceDrag = -1;
     const bool warpMoved = warpDrag >= 0;
     warpDrag = -1;
     if (warpBoxX0 >= 0)
@@ -3236,12 +3473,372 @@ int TakeEditorPanel::addWarpMarkerAtX (double xInWave)
         repaint (warpLane.getUnion (waveArea));
         sendAuditionWarp();
     }
+    else
+        noteWarpAddRefused (src);
     return at;
+}
+
+//==============================================================================
+// Slicing (slice 4c). Slice markers are frames of the file; the lane in slice mode and the
+// lines through the wave show them where the file has them (no warp).
+void TakeEditorPanel::sliceModeChanged()
+{
+    if (sliceMode())
+        startOnsets(); // once per take; the list is cached and a slider move never runs it again
+    refreshButtons();
+    syncFooterLine(); // the warp lane cue goes in slice mode: the readout line gets its width back (and again on leaving)
+    repaint();
+}
+
+void TakeEditorPanel::startOnsets()
+{
+    if (! opened || shared == nullptr || onsetsStarted)
+        return;
+    onsetsStarted = true;
+    ++detectRuns;
+    shared->onsetGen.store (1);
+    pool.addJob ([s = shared, file = take.temp]
+    {
+        std::vector<SliceMarkers::Onset> out;
+        bool ok = false;
+        {
+            juce::AudioFormatManager fm;
+            fm.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (file));
+            constexpr juce::int64 kMaxFrames = 60000000; // about 21 min at 48 kHz: a longer take is not scanned
+            if (rd != nullptr && rd->lengthInSamples > 0 && rd->numChannels > 0 && rd->sampleRate > 0.0 && rd->lengthInSamples <= kMaxFrames)
+            {
+                const auto n = (std::size_t) rd->lengthInSamples;
+                const int nch = (int) juce::jmin (rd->numChannels, 2u); // left and right, averaged
+                std::vector<float> mono (n, 0.0f);
+                juce::AudioBuffer<float> block (nch, 65536);
+                bool aborted = false;
+                for (std::size_t at = 0; at < n && ! aborted; at += 65536)
+                {
+                    const int todo = (int) juce::jmin ((std::size_t) 65536, n - at);
+                    rd->read (&block, 0, todo, (juce::int64) at, true, nch > 1);
+                    for (int c = 0; c < nch; ++c)
+                        for (int i = 0; i < todo; ++i)
+                            mono[at + (std::size_t) i] += block.getSample (c, i) / (float) nch;
+                    aborted = s->cancel.load();
+                }
+                if (! aborted)
+                {
+                    out = SliceMarkers::detect (mono.data(), n, rd->sampleRate, [s] { return s->cancel.load(); });
+                    ok = ! s->cancel.load();
+                }
+            }
+        }
+        {
+            const std::lock_guard<std::mutex> g (s->lock);
+            s->onsets = std::move (out);
+        }
+        s->onsetGen.store (ok ? 2 : 3);
+    });
+}
+
+void TakeEditorPanel::applyOnsets()
+{
+    // The first detection of a take that has no markers yet: the default sensitivity places
+    // them (one undo step). A take that has markers keeps them; the list only feeds the slider.
+    if (length <= 0 || ! (sampleRate > 0.0) || onsetList.empty())
+        return;
+    if (! SliceMarkers::sameState (slices, SliceMarkers::State {}))
+        return;
+    const Step step (*this);
+    SliceMarkers::applySensitivity (slices, slices.sens, onsetList, length, sampleRate);
+    repaint (warpLane.getUnion (waveArea));
+}
+
+void TakeEditorPanel::setSliceSens (double sens)
+{
+    if (! opened || length <= 0)
+        return;
+    const Step step (*this);
+    if (sliceMutant() == 10)
+    {
+        onsetsStarted = onsetsReady = false; // teeth: every slider step runs detection again
+        startOnsets();
+    }
+    if (onsetsReady && sliceMutant() != 7)
+        SliceMarkers::applySensitivity (slices, sens, onsetList, length, sampleRate);
+    else
+        slices.sens = SliceMarkers::clampSens (sens);
+    refreshButtons();
+    repaint (warpLane.getUnion (waveArea));
+}
+
+int TakeEditorPanel::sliceMarkerAt (juce::Point<int> p) const
+{
+    if (! warpLane.contains (p) || length <= 0)
+        return -1;
+    const auto v = sliceView();
+    int best = -1, bestD = 7;
+    for (std::size_t i = 0; i < slices.s.size(); ++i)
+    {
+        const int x = warpLane.getX() + (int) std::floor (TakeEditorMath::xOfFrame (v, slices.s[i].src));
+        const int d = std::abs (x - p.x);
+        if (d < bestD)
+        {
+            bestD = d;
+            best = (int) i;
+        }
+    }
+    return best;
+}
+
+// Slice preview: a press on a flag that is let go without moving plays that slice once, from its
+// marker to the next marker (or the crop end). Teeth (testSliceMutant): 12 = a drag plays it too,
+// 13 = it plays to the end of the take, ignoring the next marker.
+void TakeEditorPanel::sliceReleased (int i, bool moved)
+{
+    if (moved && sliceMutant() != 12)
+        return;
+    auditionSlice (i);
+}
+
+bool TakeEditorPanel::auditionSlice (int i)
+{
+    if (! opened || length <= 0 || ! onAuditionPlay || i < 0 || (std::size_t) i >= slices.s.size())
+        return false;
+    const juce::int64 lo = juce::jmax<juce::int64> (0, cropStart);
+    const juce::int64 hi = (cropEnd > 0 && cropEnd <= length) ? cropEnd : length;
+    const juce::int64 a = juce::jmax (slices.s[(std::size_t) i].src, lo);
+    const juce::int64 nextAt = (std::size_t) i + 1 < slices.s.size() ? slices.s[(std::size_t) i + 1].src : hi;
+    const juce::int64 b = sliceMutant() == 13 ? length : juce::jmin (nextAt, hi);
+    if (b - a < 1)
+        return false;
+    if (onAuditionWarp)
+        onAuditionWarp ({}); // the slice is a span of the source: no warp
+    sentRegionStart = a;
+    sentRegionEnd = b;
+    sendAuditionLevel();
+    onAuditionPlay (take.temp, a, b, length, false);
+    refreshAudition();
+    return true;
+}
+
+bool TakeEditorPanel::addSliceAt (juce::int64 frame)
+{
+    if (! opened || length <= 0 || sliceMutant() == 9)
+        return false;
+    const Step step (*this);
+    const bool added = SliceMarkers::add (slices, frame, length);
+    if (added)
+    {
+        refreshButtons();
+        repaint (warpLane.getUnion (waveArea));
+    }
+    return added;
+}
+
+// Slice by grid: the markers become pinned markers on every stepBeats-th line of the take's grid
+// (the hand grid if set, else the measured one), as one undo step. The old markers (detected,
+// hand placed, suppressed) are replaced: the button says what it does and Undo brings them back.
+// No usable grid: nothing changes and the result line says so. Returns the marker count, 0 when refused.
+// Teeth (testSliceMutant): 16 = markers not pinned, 17 = the old markers stay, 18 = the bar button
+// uses beats, 19 = no grid check (a made-up 120 bpm grid), 20 = one undo step per marker.
+int TakeEditorPanel::sliceByGrid (double stepBeats)
+{
+    if (! opened || length <= 0 || waiting || sliceMutant() == 21) // 21 = the code before the row: the buttons do nothing
+        return 0;
+    auto grid = take.grid;
+    if (! gridIsUsable())
+    {
+        if (sliceMutant() != 19)
+        {
+            setResult ("No beat grid to slice on. Set the grid first (Grid BPM and Set 1)", toneHint);
+            return 0;
+        }
+        grid = { 120.0, 0.0, true, false };
+    }
+    if (sliceMutant() == 18)
+        stepBeats = 1.0;
+    const auto lines = TakeEditorMath::gridLineFrames (grid, sampleRate, length, stepBeats);
+    if (lines.empty())
+    {
+        setResult ("The grid has no line inside the take", toneHint);
+        return 0;
+    }
+    int placed = 0;
+    if (sliceMutant() == 20)
+    {
+        {
+            const Step step (*this);
+            slices = SliceMarkers::State();
+        }
+        for (auto f : lines)
+            placed += addSliceAt (f) ? 1 : 0;
+    }
+    else
+    {
+        SliceMarkers::State next;
+        if (sliceMutant() == 17)
+            next = slices;
+        next.sens = slices.sens;
+        for (auto f : lines)
+            SliceMarkers::add (next, f, length);
+        if (sliceMutant() == 16)
+            for (auto& m : next.s)
+                m.pinned = false;
+        placed = (int) next.s.size();
+        const Step step (*this);
+        slices = std::move (next);
+    }
+    refreshButtons();
+    repaint (warpLane.getUnion (waveArea));
+    setResult (juce::String (placed) + (placed == 1 ? " marker" : " markers") + " on the grid", toneMade);
+    return placed;
+}
+
+bool TakeEditorPanel::removeSlice (int i)
+{
+    if (! opened || i < 0 || (std::size_t) i >= slices.s.size())
+        return false;
+    const Step step (*this);
+    const bool gone = SliceMarkers::removeAt (slices, i);
+    refreshButtons();
+    repaint (warpLane.getUnion (waveArea));
+    return gone;
+}
+
+void TakeEditorPanel::sliceDragMove (int i, juce::int64 frame)
+{
+    if (! opened || length <= 0)
+        return;
+    SliceMarkers::moveTo (slices, i, frame, length);
+    repaint (warpLane.getUnion (waveArea));
+}
+
+void TakeEditorPanel::exportSlices()
+{
+    if (! opened || waiting || length <= 0 || peakError.isNotEmpty() || slices.s.empty() || ! onExportSlices || ! onPlanSlices)
+        return;
+    storeSlices(); // the processor reads the markers the take holds: hand it these first
+    const auto plan = onPlanSlices (take.temp);
+    if (plan.count <= 0)
+    {
+        setResult (plan.why.isNotEmpty() ? plan.why : juce::String ("No slices to export"), toneFailed);
+        refreshButtons();
+        return;
+    }
+    if (plan.overCap && sliceMutant() != 5 && ! (sliceCapArmed && sliceArmedCount == plan.count))
+    {
+        // More than the cap: ask once. The same button, pressed again for the same count, goes ahead.
+        sliceCapArmed = true;
+        sliceArmedCount = plan.count;
+        sliceArmedMarkers = (int) slices.s.size();
+        setResult (juce::String (plan.count) + " slices is more than " + juce::String (SliceMarkers::kExportCap)
+                       + ". Press Export again to make them all", toneHint);
+        refreshButtons();
+        return;
+    }
+    sliceCapArmed = false;
+    const bool asTakes = sliceMutant() == 6 ? true : ! sliceWavButton.getToggleState();
+    askedOptions = TakeEdit::EditOptions();
+    makingText = "Making " + juce::String (plan.count) + (plan.count == 1 ? " slice..." : " slices...");
+    stretchName.clear();
+    juce::String whyNot;
+    waitTicket = onExportSlices (take.temp, asTakes, whyNot);
+    waiting = waitTicket != 0;
+    exportingSlices = waiting;
+    waitStartMs = nowMs();
+    runSeen = ! onJobState;
+    if (waiting)
+        setResult (makingText, toneHint);
+    else
+        setResult (whyNot.isNotEmpty() ? whyNot : juce::String ("Could not start: the take is no longer listed or not final."), toneFailed);
+    refreshButtons();
+}
+
+void TakeEditorPanel::showSliceReport (const HotStepLinkProcessor::TakeEditReport& r)
+{
+    waiting = false;
+    waitTicket = 0;
+    exportingSlices = false;
+    juce::String text;
+    int tone = toneMade;
+    if (! r.ok || r.sliceWritten <= 0)
+    {
+        text = r.result.error.isNotEmpty() ? r.result.error : juce::String ("No slice was made");
+        tone = toneFailed;
+    }
+    else
+    {
+        const juce::String of = r.sliceWritten < r.sliceCount ? " of " + juce::String (r.sliceCount) : juce::String();
+        text = r.sliceAsTakes ? "Made " + juce::String (r.sliceWritten) + of + " slices as new takes"
+                              : "Wrote " + juce::String (r.sliceWritten) + of + " slice files, not listed as takes";
+        if (r.sliceOverCap)
+            text << " (over " << SliceMarkers::kExportCap << ")";
+        if (r.sliceWritten < r.sliceCount)
+            tone = toneNothing;
+    }
+    setResult (text, tone);
+    refreshButtons();
+}
+
+void TakeEditorPanel::paintSlices (juce::Graphics& g) const
+{
+    // Lines through the wave: green, solid for a pinned marker, fainter for a detected one.
+    if (length <= 0 || slices.s.empty())
+        return;
+    const auto v = view();
+    const juce::Colour green (0xff4ade80);
+    for (const auto& m : slices.s)
+    {
+        const int x = waveArea.getX() + (int) std::floor (TakeEditorMath::xOfFrame (v, m.src));
+        if (x < waveArea.getX() || x > waveArea.getRight())
+            continue;
+        g.setColour (green.withAlpha (m.pinned ? 0.85f : 0.55f));
+        g.fillRect (juce::jmin (waveArea.getRight() - 1, x), waveArea.getY(), 1, waveArea.getHeight());
+    }
+}
+
+void TakeEditorPanel::paintSliceLane (juce::Graphics& g) const
+{
+    // Flags in the warp lane: a pennant per marker, green, with a white dot on a pinned one.
+    if (length <= 0 || (slices.s.empty() && ! sliceMode()))
+        return;
+    const auto v = view();
+    const juce::Colour green (0xff4ade80);
+    if (sliceMode())
+    {
+        g.setColour (green.withAlpha (0.10f));
+        g.fillRect (warpLane);
+        g.setColour (green.withAlpha (0.55f));
+        g.fillRect (warpLane.getX(), warpLane.getY(), warpLane.getWidth(), 1);
+    }
+    const float y = (float) warpLane.getY() + 3.0f, hh = (float) warpLane.getHeight() - 6.0f;
+    for (const auto& m : slices.s)
+    {
+        const double mx = TakeEditorMath::xOfFrame (v, m.src);
+        if (mx < -5.0 || mx > (double) warpLane.getWidth() + 5.0)
+            continue;
+        const float x = (float) juce::jlimit (warpLane.getX() + 5, warpLane.getRight() - 5, warpLane.getX() + (int) std::floor (mx));
+        juce::Path tag;
+        tag.startNewSubPath (x - 4.0f, y);
+        tag.lineTo (x + 4.0f, y);
+        tag.lineTo (x + 4.0f, y + hh * 0.6f);
+        tag.lineTo (x, y + hh);
+        tag.lineTo (x - 4.0f, y + hh * 0.6f);
+        tag.closeSubPath();
+        g.setColour (green.withAlpha (m.pinned ? 1.0f : 0.75f));
+        g.fillPath (tag);
+        g.setColour (kBg);
+        g.strokePath (tag, juce::PathStrokeType (1.0f));
+        if (m.pinned)
+        {
+            g.setColour (kBright);
+            g.fillEllipse (x - 1.5f, y + 1.5f, 3.0f, 3.0f);
+        }
+    }
 }
 
 void TakeEditorPanel::mouseDoubleClick (const juce::MouseEvent& e)
 {
     const bool inLane = warpLane.contains (e.getPosition());
+    if (inLane && sliceMode())
+        return; // slice mode: the lane is not the warp lane
     if (! inLane && ! waveArea.contains (e.getPosition()))
         return;
     const int i = inLane ? warpMarkerAt (e.getPosition()) : -1;
@@ -3268,6 +3865,62 @@ void TakeEditorPanel::warpMarkerDoubleClicked (int i)
     sendAuditionWarp();
 }
 
+void TakeEditorPanel::setWarpLimitCue (int marker, const juce::String& text)
+{
+    warpLimitMarker = marker;
+    warpLimitText = text;
+    warpLimitMs = juce::Time::getMillisecondCounter();
+    repaint (warpLane);
+    repaint (readoutLabel.getBounds());
+}
+
+// Round A (card 5f6c3a3d): the renderer stretches a segment only inside 0.5x..2x; past it the
+// segment is resampled and its pitch moves. Say so while the drag is there. The worse of the two
+// segments next to marker i (the farther from the range, as a factor) names itself.
+bool TakeEditorPanel::noteWarpRatio (std::size_t i)
+{
+    if (TakeEditorMath::teMutant (TakeEditorMath::mutWarpRatioNever) || i >= warpMarkers.size())
+        return false;
+    double worst = 1.0, worstFactor = 1.0;
+    int issue = 0;
+    for (std::size_t k = (i > 0 ? i - 1 : i); k <= i && k + 1 < warpMarkers.size(); ++k)
+    {
+        double ratio = 1.0;
+        const int is = TakeStretch::segmentRatioIssue (warpMarkers[k + 1].srcFrame - warpMarkers[k].srcFrame,
+                                                       warpMarkers[k + 1].dstFrame - warpMarkers[k].dstFrame, &ratio);
+        const double factor = is < 0 ? 1.0 / ratio : ratio; // how far past the range, always >= 1 when is != 0
+        if (is != 0 && factor > worstFactor)
+        {
+            worstFactor = factor;
+            worst = ratio;
+            issue = is;
+        }
+    }
+    if (issue == 0)
+        return false;
+    setWarpLimitCue ((int) i, juce::String ("Stretch ") + juce::String (worst, 2) + "x: past "
+                                  + (issue < 0 ? "0.5x" : "2x") + ", pitch moves");
+    return true;
+}
+
+void TakeEditorPanel::noteWarpAddRefused (juce::int64 src)
+{
+    if (TakeEditorMath::teMutant (TakeEditorMath::mutWarpAddNoCue))
+        return;
+    for (std::size_t i = 0; i + 1 < warpMarkers.size(); ++i)
+    {
+        if (! (src >= warpMarkers[i].srcFrame && src <= warpMarkers[i + 1].srcFrame))
+            continue;
+        const auto dst = WarpMarkers::mapFrame (warpMarkers, src, true);
+        const bool nearPrev = src - warpMarkers[i].srcFrame < WarpMarkers::kMinGapFrames || dst - warpMarkers[i].dstFrame < WarpMarkers::kMinGapFrames;
+        const std::size_t who = nearPrev ? i : i + 1;
+        const bool edge = who == 0 || who + 1 >= warpMarkers.size();
+        setWarpLimitCue ((int) who, juce::String ("Marker not added: too close to ")
+                                       + (edge ? (who == 0 ? "take start" : "take end") : (nearPrev ? "previous marker" : "next marker")));
+        return;
+    }
+}
+
 void TakeEditorPanel::warpDragMove (juce::int64 frame, bool shiftDown)
 {
     // Horizontal only: dstFrame follows the pointer, clamped between the neighbours.
@@ -3281,12 +3934,10 @@ void TakeEditorPanel::warpDragMove (juce::int64 frame, bool shiftDown)
         // R2: the drag hit its limit: the marker turns red and the lane says which.
         const bool left = target < now;
         const bool edge = left ? warpDrag == 0 : (std::size_t) warpDrag + 1 >= warpMarkers.size();
-        warpLimitMarker = warpDrag;
-        warpLimitText = juce::String ("Marker limit: ") + (edge ? (left ? "take start" : "take end") : (left ? "previous marker" : "next marker"));
-        warpLimitMs = juce::Time::getMillisecondCounter();
-        repaint (warpLane);
-        repaint (readoutLabel.getBounds());
+        setWarpLimitCue (warpDrag, juce::String ("Marker limit: ") + (edge ? (left ? "take start" : "take end") : (left ? "previous marker" : "next marker")));
     }
+    else if (now != before)
+        noteWarpRatio ((std::size_t) warpDrag);
     if (now != before)
         repaint (warpLane.getUnion (waveArea));
     if (TakeEditorMath::teMutant (TakeEditorMath::mutDragStepPerMove) && gestureOpen)
@@ -3589,7 +4240,7 @@ void TakeEditorPanel::paintWarp (juce::Graphics& g) const
     // Regions between markers, shaded by speed (blue faster, amber slower), with the
     // percent at the top left; then a line per marker through the waveform.
     ensureWarp();
-    if (length <= 0 || warpMarkers.empty())
+    if (length <= 0 || warpMarkers.empty() || sliceMode())
         return;
     const auto v = view();
     const juce::Colour blue (0xff60a5fa);
@@ -3612,6 +4263,7 @@ void TakeEditorPanel::paintWarp (juce::Graphics& g) const
         const int x = xAt (m.dstFrame);
         if (x < waveArea.getX() || x > waveArea.getRight())
             continue; // out of the zoomed view
+        ++warpLinesDrawn;
         g.setColour ((m.moved() ? kAmber : kAccent).withAlpha (0.45f));
         g.fillRect (juce::jmin (waveArea.getRight() - 1, x), waveArea.getY(), 1, waveArea.getHeight());
     }
@@ -3621,7 +4273,7 @@ void TakeEditorPanel::paintWarpLabels (juce::Graphics& g) const
 {
     // F4f: the speed labels, painted after the out-of-crop dim so a label outside S..E keeps full contrast.
     ensureWarp();
-    if (length <= 0 || warpMarkers.empty())
+    if (length <= 0 || warpMarkers.empty() || sliceMode())
         return;
     const auto v = view();
     auto xAt = [&] (juce::int64 f) { return waveArea.getX() + (int) std::floor (TakeEditorMath::xOfFrame (v, f)); };
@@ -3924,6 +4576,17 @@ void TakeEditorPanel::refreshButtons()
         pinAddButton.setEnabled (markers && selUnpinned && ! waiting); // F3
         pinRemoveButton.setEnabled (markers && selPinned && ! waiting);
         warpSelLoopButton.setEnabled (markers && hasLoop());
+        // Slicing: SLICE needs a readable take; Sens waits for the detection; Export needs markers and no job.
+        const bool readable = opened && length > 0 && peakError.isEmpty();
+        sliceButton.setEnabled (readable);
+        sliceSensBox.setEnabled (readable && sliceMode() && onsetsReady && ! waiting);
+        sliceWavButton.setEnabled (readable);
+        sliceBeatButton.setEnabled (readable && sliceMode() && ! waiting); // a take with no grid answers with a line, not a dead button
+        sliceBarButton.setEnabled (readable && sliceMode() && ! waiting);
+        sliceExportButton.setEnabled (readable && ! waiting && ! slices.s.empty());
+        if (sliceCapArmed && sliceArmedMarkers != (int) slices.s.size())
+            sliceCapArmed = false; // the markers changed after the question was asked: it is asked again
+        sliceExportButton.setButtonText (sliceCapArmed ? "Export " + juce::String (sliceArmedCount) + "?" : juce::String ("Export slices"));
         quantizeBox.setEnabled (markers && gridIsUsable());
         quantizeStrengthBox.setEnabled (markers && gridIsUsable());
         quantizeButton.setEnabled (markers && anySel && gridIsUsable() && ! waiting);
@@ -4028,7 +4691,7 @@ std::vector<TakeEditorPanel::Area> TakeEditorPanel::areasForTest() const
              { "Fit to bars", fitButton.getBounds(), true, true },   { "Tempo field", tempoField.getBounds(), true, true },
              { "Bars readout", barsLabel.getBounds(), false, false }, { "Stretch to fit", stretchButton.getBounds(), true, true },
              { "Play", playButton.getBounds(), true, true },         { "Stop", stopButton.getBounds(), true, true },
-             { "Loop", loopButton.getBounds(), true, true },
+             { "Loop", loopButton.getBounds(), true, true },         { "A/B", abButton.getBounds(), true, true },
              { "Loop /2", loopHalfButton.getBounds(), true, true }, { "Loop x2", loopDoubleButton.getBounds(), true, true },
              { "Grid resolution", gridResBox.getBounds(), true, true },
              { "Grid resolution label", gridResLabel.getBounds(), false, false }, { "Tempo unit", tempoUnit.getBounds(), false, false },
@@ -4053,7 +4716,10 @@ std::vector<TakeEditorPanel::Area> TakeEditorPanel::areasForTest() const
              { "Grid half", gridHalfButton.getBounds(), true, true },
              { "Grid double", gridDoubleButton.getBounds(), true, true }, { "Reset grid", gridResetButton.getBounds(), true, true },
              { "Grid offset", gridOffsetLabel.getBounds(), false, false }, { "Warp marker line", warpInfoLabel.getBounds(), false, false }, // readouts2: +2 areas
-             { "Click", clickButton.getBounds(), true, true } }; // metronome: +1 area, a button
+             { "Click", clickButton.getBounds(), true, true },  // metronome: +1 area, a button
+             { "Slice", sliceButton.getBounds(), true, true }, { "Slice sensitivity", sliceSensBox.getBounds(), true, true },
+             { "Slice WAV only", sliceWavButton.getBounds(), true, true }, { "Export slices", sliceExportButton.getBounds(), true, true },  // slice 4c: +4 areas
+             { "Slice by beat", sliceBeatButton.getBounds(), true, true }, { "Slice by bar", sliceBarButton.getBounds(), true, true } }; // slice by grid: +2 areas
 }
 #endif
 
@@ -4118,7 +4784,10 @@ void TakeEditorPanel::resized()
         const int phBox = juce::jmin (phW, (int) std::ceil (pg.getBoundingBox (0, -1, true).getWidth()) + 10);
         const int undoX = c.getRight() - 88 - 8 - 56 - 4 - 56;
         const int posW = 20;
-        playheadBoxBounds = { undoX - 8 - phBox, 17, phBox, 18 };
+        // SPEC-7: the A/B button sits left of Undo (the zoom row has no spare width at the 1182 minimum).
+        const int abX = undoX - 8 - 50;
+        abButton.setBounds (abX, 14, 50, 24);
+        playheadBoxBounds = { abX - 8 - phBox, 17, phBox, 18 };
         posCaption = { playheadBoxBounds.getX() - 4 - posW, 17, posW, 18 };
         const int headW = juce::jmax (80, posCaption.getX() - 8 - x);
         juce::GlyphArrangement ga;
@@ -4143,11 +4812,14 @@ void TakeEditorPanel::resized()
     // the spare height. 818: waveform 290, 760: 232 (Round C1: cards 88 for value captions).
     const int padW = 112, padGap = 6, waveW = juce::jmax (40, w - padW - padGap);
     const int H = getHeight(), cardH = 88, zoomH = 30, gap = 8, footH = 24;
+    const int sliceH = 30; // slice 4c: the slice row (SLICE, Sens, WAV only, Export slices) between the wave and the zoom row
     const int footY = H - footH, card2Y = footY - gap - cardH, card1Y = card2Y - gap - cardH, zoomY = card1Y - gap - zoomH;
-    const int panelBottom = zoomY - gap;
+    const int sliceY = zoomY - gap - sliceH;
+    const int panelBottom = sliceY - gap;
     wavePanelFrame = { x, 44, waveW, juce::jmax (0, panelBottom - 44) };
     waveFrame = { x, kAboveWave, waveW, juce::jmax (0, panelBottom - kAxisH - kAboveWave) }; // D2: the seconds axis replaces overview + scroll strip
     zoomFrame = { x, zoomY, w, zoomH };
+    sliceFrame = { x, sliceY, w, sliceH };
     footerFrame = { x, footY, w, footH };
     {
         const int t1 = 260, f1 = 280; // TIMING and FADES widths; the right card takes the rest
@@ -4181,6 +4853,10 @@ void TakeEditorPanel::resized()
         put (snapGridButton, 38, 4);  put (zeroButton, 48, 8);
         put (zoomOutButton, 24, 4);   put (zoomInButton, 24, 4);   put (zoomFitButton, 36, 4); put (zoomLoopButton, 68, 0); // D2c: "Loop zoom"
     }
+#if defined (HSLINK_TEST_HOOKS)
+    if (abMutantForTest.load() == 3) // teeth: the slice-2 zoom-row slot (overlaps Loop at the minimum width)
+        abButton.setBounds (zoomFrame.getX() + 5 + 44 + 4 + 44 + 10, zoomFrame.getY() + 3, 50, 24);
+#endif
     // Card interiors (Round C1, 88 px): header 14 at +4, caption A 10 at +18, box A 24 at +28,
     // caption B 10 at +53, box B 24 at +63 (bottom 87); inner x = card x + 8.
     auto rowIn = [] (juce::Rectangle<int> card, int which) { return juce::Point<int> (card.getX() + 8, card.getY() + (which == 0 ? 28 : 63)); };
@@ -4228,6 +4904,12 @@ void TakeEditorPanel::resized()
         lcd (tempoField.getBounds());
     }
     lay (rowIn (cardFrames[1], 0), { { &warpButton, P (40, 8) }, { &warpHostButton, P (70, 4) }, { &warpSelLoopButton, P (76, 8) }, { &warpResetButton, P (72, 0) } });
+    {
+        // Slice 4c: the slice row, like the zoom row: border 1 + padding 4, buttons 24 tall.
+        lay ({ sliceFrame.getX() + 5, sliceFrame.getY() + 3 }, { { &sliceButton, P (52, 8) }, { &sliceSensBox, P (92, 8) }, { &sliceBeatButton, P (64, 4) }, { &sliceBarButton, P (56, 8) },
+                                                                                       { &sliceWavButton, P (70, 4) }, { &sliceExportButton, P (96, 0) } });
+        lcd (sliceSensBox.getBounds());
+    }
     // D1c (owner 12:50): one horizontal gap between the bottom-card boxes and buttons, from the
     // Widescreen UI Standard V1 S4.2 (line 173: "Gap between adjacent buttons: 4-8px"); 6 so a
     // stepper + never reads as touching its neighbour, and the warp row still fits its card.
@@ -4559,6 +5241,7 @@ void TakeEditorPanel::paintSecondsAxis (juce::Graphics& g) const
 
 void TakeEditorPanel::paint (juce::Graphics& g)
 {
+    warpFlagsDrawn = warpLinesDrawn = laneCuesDrawn = 0;
     g.fillAll (kPanel);
     g.setColour (kEdge);
     g.drawRect (getLocalBounds().expanded (1, 0), 1);
@@ -4671,7 +5354,7 @@ void TakeEditorPanel::paint (juce::Graphics& g)
         const float y = (float) warpLane.getY() + 3.0f, hh = (float) warpLane.getHeight() - 6.0f;
         const float limitAlpha = warpLimitMarker >= 0
             ? 1.0f - juce::jlimit (0.0f, 1.0f, (float) (juce::Time::getMillisecondCounter() - warpLimitMs) / (float) kWarpLimitFadeMs) : 0.0f;
-        for (size_t mi = 0; mi < warpMarkers.size(); ++mi)
+        for (size_t mi = 0; mi < warpMarkers.size() && ! sliceMode(); ++mi) // slice mode: the warp markers are kept but not drawn
         {
             const auto& m = warpMarkers[mi];
             const double mx = TakeEditorMath::xOfFrame (v, m.dstFrame);
@@ -4686,6 +5369,7 @@ void TakeEditorPanel::paint (juce::Graphics& g)
             tag.lineTo (x, y + hh);
             tag.lineTo (x - 5.0f, y + hh * 0.6f);
             tag.closeSubPath();
+            ++warpFlagsDrawn;
             const bool sel = warpSelectedAt ((int) mi);
             const auto base = sel ? kBright : (m.moved() ? kAmber : kAccent);
             g.setColour ((int) mi == warpLimitMarker ? base.interpolatedWith (juce::Colours::red, limitAlpha) : base);
@@ -4723,6 +5407,7 @@ void TakeEditorPanel::paint (juce::Graphics& g)
         // on a dark backing so they read over markers; the text is never clipped.
         auto laneCue = [&] (const juce::String& text, juce::Colour colour, float alpha)
         {
+            ++laneCuesDrawn;
             const juce::Font font (juce::FontOptions (11.0f, juce::Font::bold));
             juce::GlyphArrangement ga;
             ga.addLineOfText (font, text, 0.0f, 0.0f);
@@ -4740,12 +5425,16 @@ void TakeEditorPanel::paint (juce::Graphics& g)
             g.setFont (font);
             g.drawText (text, box.reduced (4, 0), juce::Justification::centredLeft, false);
         };
-        if (! (warpLimitMarker >= 0 && limitAlpha > 0.0f) && warpHostNote.isNotEmpty())
+        // Slice mode hides the warp markers and so their cues too (testSliceMutant 14 = the cue still draws).
+        const bool cuesOn = ! sliceMode() || sliceMutant() == 14;
+        if (cuesOn && ! (warpLimitMarker >= 0 && limitAlpha > 0.0f) && warpHostNote.isNotEmpty())
             laneCue (warpHostNote, juce::Colour (0xffffb040), 1.0f); // B1: Warp to host with no host tempo
         // v5b R2b: "Shift: free drag" is a waveform tooltip (getTooltip), not a cue on the footer line.
-        if (warpLimitMarker >= 0 && limitAlpha > 0.0f)
+        if (cuesOn && warpLimitMarker >= 0 && limitAlpha > 0.0f)
             laneCue (warpLimitText, juce::Colour (0xffff5a5a), juce::jlimit (0.0f, 1.0f, 2.0f * limitAlpha)); // full opacity for the first half of the fade
     }
+
+    paintSliceLane (g);
 
     // Waveform
     g.setColour (kField);
@@ -4784,11 +5473,12 @@ void TakeEditorPanel::paint (juce::Graphics& g)
         g.fillRect (juce::jmin (waveArea.getX() + (int) std::floor (b.x), waveArea.getRight() - 1), waveArea.getY(), 1, waveArea.getHeight());
     }
     paintWarp (g);
+    paintSlices (g);
     if (length > 0)
     {
         using namespace TakeEditorMath;
         const auto v = view();
-        auto at = [&] (juce::int64 f) { return waveArea.getX() + (int) std::floor (juce::jlimit (-1.0, (double) waveArea.getWidth() + 1.0, xOfFrame (v, f))); };
+        auto at =[&] (juce::int64 f) { return waveArea.getX() + (int) std::floor (juce::jlimit (-1.0, (double) waveArea.getWidth() + 1.0, xOfFrame (v, f))); };
         const int xs = at (cropStart);
         const int xe = teMutant (mutHandleEdgeClamp) ? juce::jmin (waveArea.getRight(), at (cropEnd)) : at (cropEnd);
         // Outside the crop: dimmed. A handle off the view is not drawn (the dimming runs to the edge).
@@ -4889,6 +5579,11 @@ void TakeEditorPanel::paintLayoutFrame (juce::Graphics& g) const
         g.setColour (kEdge);
         g.drawRoundedRectangle (zoomFrame.toFloat().reduced (0.5f), 4.0f, 1.0f);
     }
+    if (! sliceFrame.isEmpty())
+    {
+        g.setColour (kEdge);
+        g.drawRoundedRectangle (sliceFrame.toFloat().reduced (0.5f), 4.0f, 1.0f);
+    }
 }
 
 #if defined (HSLINK_TEST_HOOKS)
@@ -4898,10 +5593,11 @@ std::vector<TakeEditorPanel::LayoutItem> TakeEditorPanel::layoutRowsForTest() co
     auto add = [&r] (const char* row, int group, const char* name, juce::Rectangle<int> b) { r.push_back ({ row, group, { name, b, false, false } }); };
     // The vertical stack, top to bottom (y, h matter).
     add ("stack", 0, "wave panel", wavePanelFrame);
-    add ("stack", 1, "zoom row", zoomFrame);
-    add ("stack", 2, "card row 1", cardFrames[0].getUnion (cardFrames[1]));
-    add ("stack", 3, "card row 2", cardFrames[2].getUnion (cardFrames[3]));
-    add ("stack", 4, "footer", footerFrame);
+    add ("stack", 1, "slice row", sliceFrame);
+    add ("stack", 2, "zoom row", zoomFrame);
+    add ("stack", 3, "card row 1", cardFrames[0].getUnion (cardFrames[1]));
+    add ("stack", 4, "card row 2", cardFrames[2].getUnion (cardFrames[3]));
+    add ("stack", 5, "footer", footerFrame);
     // Wave panel beside the pad (x, w matter).
     add ("wavepad", 0, "wave panel", wavePanelFrame);
     add ("wavepad", 1, "GRID EDIT", gridPadFrame);
@@ -4961,7 +5657,7 @@ void TakeEditorPanel::syncFooterLine()
     // F4b: the lane cue (paint, right end of the footer line) and the label never overlap:
     // while a cue shows, the label keeps only the slice left of it, elided, full text as tooltip.
     auto area = footerTextFrame;
-    if (warpHostNote.isNotEmpty() && ! area.isEmpty())
+    if (warpHostNote.isNotEmpty() && (! sliceMode() || sliceMutant() == 15) && ! area.isEmpty())
     {
         juce::GlyphArrangement ga;
         ga.addLineOfText (juce::Font (juce::FontOptions (11.0f, juce::Font::bold)), warpHostNote, 0.0f, 0.0f);

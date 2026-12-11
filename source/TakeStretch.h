@@ -21,6 +21,20 @@ namespace TakeStretch
     constexpr double kMaxSeconds = 600.0;              // as the tempo job: 10 minutes
     constexpr int kMaxChannels = 8;
 
+    // Card 5f6c3a3d round A: renderWarped stretches a warp segment only when its ratio (output
+    // over input length) is inside kMinRatio..kMaxRatio; outside it the segment is resampled
+    // linearly and the pitch moves. 0 = inside, -1 = squeezed below kMinRatio, +1 = stretched
+    // above kMaxRatio. Same comparison as renderWarped; the editor uses it to say so.
+    inline int segmentRatioIssue (std::int64_t srcLen, std::int64_t dstLen, double* ratioOut = nullptr)
+    {
+        if (srcLen <= 0 || dstLen <= 0)
+            return 0;
+        const double ratio = (double) dstLen / (double) srcLen;
+        if (ratioOut != nullptr)
+            *ratioOut = ratio;
+        return ratio < kMinRatio ? -1 : (ratio > kMaxRatio ? 1 : 0);
+    }
+
     struct StretchRequest
     {
         juce::File source, dest;

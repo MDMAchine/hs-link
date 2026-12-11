@@ -24,6 +24,7 @@ std::atomic<int> testLevelMutant { lvMutNone };
 #if defined (HSLINK_TEST_HOOKS)
 std::atomic<const char*> testEditPartToken { nullptr };
 std::atomic<bool> testUntaggedWarp { false };
+std::atomic<bool> testWarpKeepsWholeTake { false };
 #endif
 
 EditData EditData::sanitized (juce::int64 lengthSamples) const
@@ -379,6 +380,13 @@ namespace
             std::int64_t w0 = 0, w1 = 0;
             if (! WarpMarkers::warpedCropRange (opt.warp, cs, ce, (std::int64_t) out.getNumSamples(), w0, w1))
                 return fail ("the crop region is empty");
+#if defined (HSLINK_TEST_HOOKS)
+            if (testWarpKeepsWholeTake.load())
+            {
+                w0 = 0;
+                w1 = (std::int64_t) out.getNumSamples();
+            }
+#endif
             if (w0 > 0 || w1 < (std::int64_t) out.getNumSamples())
             {
                 juce::AudioBuffer<float> part (out.getNumChannels(), (int) (w1 - w0));

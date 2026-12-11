@@ -11,7 +11,7 @@
 namespace
 {
     const juce::Colour kBg (0xff0b0e16), kPanel (0xff111521), kAccent (0xfff472b6), kText (0xffd6dbe8);
-    const juce::Colour kBright (0xfff3f5fa), kDim (0xff7c859d), kField (0xff0a0d16), kEdge (0x38a0aac8);
+    const juce::Colour kBright (0xfff3f5fa), kDim (0xff7c859d), kField (HslinkLook::kFieldArgb), kEdge (0x38a0aac8);
     const juce::Colour kAmberA (0xfffbbf24), kAmberB (0xfff59e0b), kOk (0xff86efac), kBad (0xfffca5a5);
     const juce::Colour kLav (0xffc4b5fd);
     // Text alpha of a Backend menu entry the server does not list. The entry stays an
@@ -61,6 +61,8 @@ HslinkLook::HslinkLook()
     setColour (juce::TooltipWindow::outlineColourId, kEdge);
 }
 
+static void paintDisabledBody (juce::Graphics& g, juce::Rectangle<float> r, float corner);
+
 void HslinkLook::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down)
 {
     auto r = b.getLocalBounds().toFloat().reduced (0.5f);
@@ -81,6 +83,24 @@ void HslinkLook::drawButtonBackground (juce::Graphics& g, juce::Button& b, const
     auto fill = on ? kAccent.withAlpha (0.14f) : kField;
     if (over) fill = fill.brighter (0.15f);
     if (down) fill = fill.brighter (0.25f);
+    if (b.getComponentID() == "stepglyph")
+    {
+        // Rule b: Bars - and + glyphs stay kText; the body shows enabled (field + edge) or
+        // disabled (recessed, hatched, faint edge).
+        if (b.isEnabled())
+        {
+            g.setColour (fill);
+            g.fillRoundedRectangle (r, 4.0f);
+            g.setColour (kEdge);
+        }
+        else
+        {
+            paintDisabledBody (g, r, 4.0f);
+            g.setColour (kEdge.withAlpha (0.45f));
+        }
+        g.drawRoundedRectangle (r, 4.0f, 1.0f);
+        return;
+    }
     if (b.getComponentID() == "zoomglyph")
     {
         // R40: the body carries the state, the glyph never dims. Enabled: lifted fill and a
@@ -113,7 +133,7 @@ void HslinkLook::drawButtonText (juce::Graphics& g, juce::TextButton& b, bool, b
                          : (b.getToggleState() || b.getComponentID() == "pink" ? kAccent : kText);
     if (b.getComponentID() == "pink" && b.isEnabled() && (bool) b.getProperties().getWithDefault ("solid", false))
         c = kBg; // D1a: dark text on the solid accent pill
-    if (! b.isEnabled() && b.getComponentID() != "zoomglyph") // R40: the zoom - and + glyphs stay kText at full alpha
+    if (! b.isEnabled() && b.getComponentID() != "zoomglyph" && b.getComponentID() != "stepglyph") // R40: the zoom - and + glyphs stay kText at full alpha
         c = gen ? c.withAlpha (0.5f) : kDim.withAlpha (0.6f);
     g.setColour (c);
     g.setFont (juce::FontOptions (gen ? 17.0f : 12.0f, juce::Font::bold));
@@ -198,8 +218,28 @@ void HslinkLook::positionComboBoxText (juce::ComboBox& box, juce::Label& label)
     label.setMinimumHorizontalScale (1.0f);
 }
 
-void HslinkLook::fillTextEditorBackground (juce::Graphics& g, int w, int h, juce::TextEditor&)
+// Rule b: a disabled field or glyph button keeps its text at full alpha; the body carries
+// the state as a recessed kBg fill with faint diagonal hatching.
+static void paintDisabledBody (juce::Graphics& g, juce::Rectangle<float> r, float corner)
 {
+    g.setColour (kBg);
+    g.fillRoundedRectangle (r, corner);
+    juce::Graphics::ScopedSaveState ss (g);
+    juce::Path clip;
+    clip.addRoundedRectangle (r, corner);
+    g.reduceClipRegion (clip);
+    g.setColour (kEdge.withAlpha (0.35f));
+    for (float x = r.getX() - r.getHeight(); x < r.getRight(); x += 7.0f)
+        g.drawLine (x, r.getBottom(), x + r.getHeight(), r.getY(), 1.0f);
+}
+
+void HslinkLook::fillTextEditorBackground (juce::Graphics& g, int w, int h, juce::TextEditor& e)
+{
+    if (! e.isEnabled() && e.getProperties()["hslinkHatch"]) // Job D: only the Avoid editor opts in
+    {
+        paintDisabledBody (g, { 0.0f, 0.0f, (float) w, (float) h }, 4.0f);
+        return;
+    }
     g.setColour (kField);
     g.fillRoundedRectangle (0.0f, 0.0f, (float) w, (float) h, 4.0f);
 }
@@ -216,7 +256,8 @@ void HslinkLook::drawTextEditorOutline (juce::Graphics& g, int w, int h, juce::T
             return;
         }
     }
-    g.setColour (e.hasKeyboardFocus (true) ? kAccent.withAlpha (0.7f) : kEdge);
+    const bool hatch = ! e.isEnabled() && (bool) e.getProperties()["hslinkHatch"];
+    g.setColour (hatch ? kEdge.withAlpha (0.45f) : (e.hasKeyboardFocus (true) ? kAccent.withAlpha (0.7f) : kEdge));
     g.drawRoundedRectangle (0.5f, 0.5f, (float) w - 1.0f, (float) h - 1.0f, 4.0f, 1.0f);
 }
 
@@ -299,6 +340,67 @@ juce::Colour HslinkLook::unlistedItemColour (bool onHighlightBar)
     return kText.withAlpha (onHighlightBar ? kUnlistedItemAlphaOnBar : kUnlistedItemAlpha);
 }
 
+void HslinkLook::drawLabel (juce::Graphics& g, juce::Label& l)
+{
+    auto* s = dynamic_cast<juce::Slider*> (l.getParentComponent());
+    if (s == nullptr || s->getSliderStyle() != juce::Slider::IncDecButtons
+        || ! (bool) s->getProperties()["hslinkStepper"]) // Job D: only the Bars stepper opts in
+    {
+        LookAndFeel_V4::drawLabel (g, l);
+        return;
+    }
+    // Stepper value box: text at full kText alpha (rule b); the body shows the state.
+    const auto r = l.getLocalBounds().toFloat().reduced (0.5f);
+    if (s->isEnabled())
+    {
+        g.setColour (kField);
+        g.fillRoundedRectangle (r, 4.0f);
+        g.setColour (kEdge);
+    }
+    else
+    {
+        paintDisabledBody (g, r, 4.0f);
+        g.setColour (kEdge.withAlpha (0.45f));
+    }
+    g.drawRoundedRectangle (r, 4.0f, 1.0f);
+    if (! l.isBeingEdited())
+    {
+        g.setColour (kText);
+        g.setFont (getLabelFont (l));
+        g.drawFittedText (l.getText(), l.getLocalBounds().reduced (2, 0), juce::Justification::centred, 1, 1.0f);
+    }
+}
+
+HotStepLinkEditor::StepperSlider::StepperSlider()
+{
+    getProperties().set ("hslinkStepper", true); // opt in to the stepper value box (HslinkLook::drawLabel)
+}
+
+// JUCE Slider (re)creates its buttons here (style or look change): valueBox, then inc, then dec.
+// Tag them once per creation rather than in every resized().
+void HotStepLinkEditor::StepperSlider::lookAndFeelChanged()
+{
+    juce::Slider::lookAndFeelChanged();
+    for (auto* c : getChildren())
+        if (auto* b = dynamic_cast<juce::Button*> (c))
+            b->setComponentID ("stepglyph");
+}
+
+void HotStepLinkEditor::StepperSlider::resized()
+{
+    juce::Slider::resized();
+    const int w = getWidth(), h = getHeight(), bw = juce::jmin (kBtnW, w / 3);
+    int buttonIndex = 0; // child order: inc button first (right), dec button second (left)
+    for (auto* c : getChildren())
+    {
+        if (auto* b = dynamic_cast<juce::Button*> (c))
+            b->setBounds (buttonIndex++ == 0 ? juce::Rectangle<int> (w - bw, 0, bw, h)
+                                             : juce::Rectangle<int> (0, 0, bw, h));
+        else if (dynamic_cast<juce::Label*> (c) != nullptr)
+            c->setBounds (bw, 0, w - 2 * bw, h);
+    }
+}
+
 juce::Font HslinkLook::getLabelFont (juce::Label& l)
 {
     return l.getFont();
@@ -346,6 +448,7 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
     caption (backendCaption, "Backend");
     caption (aceModelCaption, "ACE model");
     caption (durationCaption, "Duration (s)");
+    caption (barsCaption, "Bars");
     caption (takesCaption, "Takes");
     caption (variationCaption, "Variation");
     caption (guidanceCaption, "Guidance");
@@ -358,6 +461,17 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
     captionEditor.onTextChange = [this] { proc.setCaption (captionEditor.getText()); };
     addAndMakeVisible (captionEditor);
     captionEditor.setText (proc.getCaption(), false); // after parenting: the text takes the theme colour, not the default look's
+    promptHistoryButton.setTooltip ("Recent captions and tags");
+    promptHistoryButton.onClick = [this] { showPromptHistoryMenu(); };
+    addAndMakeVisible (promptHistoryButton);
+    rebuildTagChips();
+
+    caption (negativeCaption, "Avoid");
+    negativeEditor.setTextToShowWhenEmpty ("what the music should not have", kText.withAlpha (0.4f));
+    negativeEditor.onTextChange = [this] { proc.setNegative (negativeEditor.getText()); };
+    negativeEditor.getProperties().set ("hslinkHatch", true); // opt in to the disabled hatch (HslinkLook)
+    addAndMakeVisible (negativeEditor);
+    negativeEditor.setText (proc.getNegative(), false); // after parenting (theme text colour)
 
     caption (lyricsCaption, "Lyrics");
     lyricsEditor.setMultiLine (true, true);
@@ -446,6 +560,12 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
     takeEditor.onSetEdit = [this] (const juce::File& temp, const TakeEdit::EditData& e) { return proc.setTakeEdit (temp, e); };
     takeEditor.onSetGrid = [this] (const juce::File& temp, const TakeEdit::GridEdit& g) { return proc.setTakeGrid (temp, g); };
     takeEditor.onSetWarp = [this] (const juce::File& temp, const std::vector<WarpMarkers::Marker>& m, bool ed, double tag) { return proc.setTakeWarp (temp, m, ed, tag); };
+    takeEditor.onSetSlices = [this] (const juce::File& temp, const std::string& text) { return proc.setTakeSlices (temp, text); };
+    takeEditor.onPlanSlices = [this] (const juce::File& temp) { return proc.planSliceExport (temp); };
+    takeEditor.onExportSlices = [this] (const juce::File& temp, bool asTakes, juce::String& whyNot)
+    {
+        return proc.requestSliceExport (temp, asTakes, &whyNot);
+    };
     takeEditor.onApply = [this] (const juce::File& temp, const TakeEdit::EditData& e, const TakeEdit::EditOptions& o, juce::String& whyNot)
     {
         return proc.requestTakeEdit (temp, e, o, &whyNot);
@@ -486,6 +606,8 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
         proc.editorAudition.setLevel (s, e, n, d.fadeInMs, d.fadeOutMs, d.loopXfadeMs, d.gainDb, d.reverse);
     };
     takeEditor.onAuditionLoop = [this] (bool on) { proc.editorAudition.setLoop (on); };
+    takeEditor.onAuditionCompare = [this] (bool on) { proc.editorAudition.setCompareOriginal (on); };
+    takeEditor.onAuditionComparing = [this] { return proc.editorAudition.isComparingOriginal(); };
     takeEditor.onAuditionClick = [this] (bool on, double bpm, double downbeat) { proc.editorAudition.setClick (on, bpm, downbeat); };
     takeEditor.onAuditionRegion = [this] (juce::int64 s, juce::int64 e, juce::int64 n) { proc.editorAudition.setRegion (s, e, n); };
     takeEditor.onAuditionState = [this] { return (int) proc.editorAudition.getState(); };
@@ -514,11 +636,23 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
     keyEditor.setPasswordCharacter ((juce::juce_wchar) '*');
     keyEditor.onTextChange = [this]
     {
-        bool saveTried = false;
-        const bool stored = proc.setDawKey (keyEditor.getText().trim(), &saveTried);
-        noteKeySave (saveTried, stored);
+#if defined (HSLINK_TEST_HOOKS)
+        if (juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "KEY_NO_DEBOUNCE")
+        {
+            bool saveTried = false; // teeth: the old per-keystroke save
+            const bool stored = proc.setDawKey (keyEditor.getText().trim(), &saveTried);
+            noteKeySave (saveTried, stored);
+            updateExposureWarning();
+            return;
+        }
+#endif
+        proc.setDawKey (keyEditor.getText().trim(), nullptr, true); // used now, saved after the pause
+        if (proc.dawKeySavePending())
+            keySaveTimer.startTimer (kKeySaveDebounceMs); // restarts on every keystroke
         updateExposureWarning();
     };
+    keySaveTimer.fire = [this] { flushKeySave(); };
+    keyEditor.onFocusLost = [this] { flushKeySave(); };
 #if defined (HSLINK_TEST_HOOKS)
     if (testKeyRevealMutant == 4) // teeth 4: the old order, text before the field has a parent
         keyEditor.setText (proc.getDawKey(), false);
@@ -545,6 +679,25 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
         s->setTextBoxStyle (juce::Slider::TextBoxRight, false, 54, 22);
         addAndMakeVisible (*s);
     }
+    barsSlider.setSliderStyle (juce::Slider::IncDecButtons);
+    barsSlider.setTextBoxStyle (juce::Slider::TextBoxLeft, false, StepperSlider::kBoxW, StepperSlider::kH);
+    barsSlider.setRange (0.0, (double) DawJobRequest::kMaxBars, 1.0);
+    barsSlider.textFromValueFunction = [] (double v) { return v < 0.5 ? juce::String ("Off") : juce::String (juce::roundToInt (v)); };
+    barsSlider.valueFromTextFunction = [] (const juce::String& t) { return (double) juce::jmax (0, t.getIntValue()); };
+    barsSlider.setValue ((double) proc.getBars(), juce::dontSendNotification);
+    barsSlider.onValueChange = [this] { proc.setBars (juce::roundToInt (barsSlider.getValue())); };
+    addAndMakeVisible (barsSlider);
+    matchLoopButton.onClick = [this]
+    {
+        const auto& s = proc.hostSync;
+        const int n = DawJobRequest::barsForHostLoop (true, s.loopStartPpq.load (std::memory_order_relaxed),
+                                                      s.loopEndPpq.load (std::memory_order_relaxed),
+                                                      s.timeSigNum.load (std::memory_order_relaxed),
+                                                      s.timeSigDen.load (std::memory_order_relaxed));
+        if (n > 0)
+            barsSlider.setValue ((double) n, juce::sendNotificationSync); // onValueChange stores it
+    };
+    addAndMakeVisible (matchLoopButton);
     durationAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, "duration", durationSlider);
     takesAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, "takes", takesSlider);
     // Every backend change (combo, role tile, preset, automation) re-applies the Takes limit.
@@ -639,7 +792,8 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
 
     // R5 take list + audition
     // Cells name their take by key; the file is looked up from the entry at the action.
-    takeList.onSelect = [this] (const juce::String& key) { selectTake (key); };
+    takeList.onSelect = [this] (const juce::String& key) { kbTakeKey = key; selectTake (key); takeList.grabKeyboardFocus(); };
+    takeList.setWantsKeyboardFocus (true); // SPEC-3 keyboard browse
     takeList.dragFileFor = [this] (const juce::String& key) { return dragFileFor (key); };
     takeList.onAdd = [this] (const juce::String& key)
     {
@@ -668,6 +822,16 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
         refreshTakes();
     };
     addAndMakeVisible (clearUnstarredButton);
+    takeSortBox.addItem ("Newest", 1 + (int) TakeGrid::SortMode::newest);
+    takeSortBox.addItem ("Starred first", 1 + (int) TakeGrid::SortMode::starredFirst);
+    takeSortBox.addItem ("Tempo", 1 + (int) TakeGrid::SortMode::tempo);
+    takeSortBox.setSelectedId (1 + (int) TakeGrid::SortMode::newest, juce::dontSendNotification);
+    takeSortBox.setTooltip ("Sort the takes list");
+    takeSortBox.onChange = [this] { refreshTakes(); };
+    addAndMakeVisible (takeSortBox);
+    takeStarredOnly.setTooltip ("Show only starred takes");
+    takeStarredOnly.onClick = [this] { refreshTakes(); };
+    addAndMakeVisible (takeStarredOnly);
     deleteNotice.setFont (juce::FontOptions (10.5f));
     deleteNotice.setJustificationType (juce::Justification::centredLeft);
     deleteNotice.setMinimumHorizontalScale (1.0f);
@@ -695,6 +859,7 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
     exportMidiMenuButton.onClick = [this] { setMidiPickerOpen (! midiPicker.isVisible()); };
     addAndMakeVisible (exportMidiMenuButton);
     midiPicker.closeButton.onClick = [this] { setMidiPickerOpen (false); };
+    midiPicker.onSettingsChanged = [this] { refreshMidiPreview(); };
     addChildComponent (midiPicker);
     exportMidiButton.onClick = [this] { exportMidi(); };
     quantizeBox.addItem ("Q Off", 1);
@@ -771,12 +936,39 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
         refreshSource();
     };
     addAndMakeVisible (captureNowButton);
+    // Retroactive capture (plugin only): LISTEN is a memory-only switch, never saved; GRAB writes the last 4 bars.
+    listenButton.setClickingTogglesState (true);
+    listenButton.setComponentID ("arm");
+    listenButton.setTooltip ("Keep the last 32 s of the host audio in memory while the host plays (off at every start, never saved)."
+                             " Needs the host tempo");
+    listenButton.onClick = [this]
+    {
+#if defined (HSLINK_TEST_HOOKS)
+        if (testGrabMutant.load() != 3)
+#endif
+            proc.setListen (listenButton.getToggleState());
+        refreshGrab();
+    };
+    grabButton.setComponentID ("pink");
+    grabButton.onClick = [this]
+    {
+#if defined (HSLINK_TEST_HOOKS)
+        if (testGrabMutant.load() == 4)
+            return;
+#endif
+        doGrab();
+    };
+    addChildComponent (listenButton);
+    addChildComponent (grabButton);
+    listenButton.setVisible (! standalone);
+    grabButton.setVisible (! standalone);
+    refreshGrab();
     sourceCaption.setVisible (false); // the SOURCE panel header is painted
     refHintSeen = HotStepLinkProcessor::loadRefHintSeen();
     sourceWave.setRefHint (! refHintSeen, standalone);
     sourceWave.onRefHintDismiss = [this] { dismissRefHint(); };
-    sourceWave.setTooltip (refHintSeen ? "Captured source clip (repaint / lego)"
-                                       : "Captured source clip (repaint / lego). Click the hint to hide it");
+    sourceWave.setTooltip (refHintSeen ? "Source clip, captured or loaded (repaint / lego)"
+                                       : "Source clip, captured or loaded (repaint / lego). Click the hint to hide it");
     addAndMakeVisible (sourceWave);
     dropButton.setTooltip ("Pick a WAV as the repaint / lego source, or drop one on the window");
     dropButton.onClick = [this]
@@ -896,6 +1088,7 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
             collectionPanel.showNote ("Could not change the star of " + it.name, true);
     };
     collectionPanel.onRemove = [this] (const CollectionItem& it) { confirmRemoveFromCollection (it); };
+    collectionPanel.onEditTags = [this] (const CollectionItem& it) { editCollectionTags (it); };
     collectionPanel.onSelect = [this] (const CollectionItem& it)
     {
         // Same audition path as a take cell; clicking the selected row again turns it off.
@@ -1005,10 +1198,20 @@ MidiExportPopover::MidiExportPopover()
         oneFileButton.setButtonText (oneFileButton.getToggleState() ? "One file" : "Separate files");
         perBeatButton.setButtonText (perBeatButton.getToggleState() ? "Per beat" : "Per bar");
     };
-    oneFileButton.onClick = words;
-    perBeatButton.onClick = words;
+    auto changed = [this] { if (onSettingsChanged != nullptr) onSettingsChanged(); };
+    oneFileButton.onClick = [words, changed] { words(); changed(); };
+    perBeatButton.onClick = [words, changed] { words(); changed(); };
+    for (auto* b : { &drumsButton, &melodyButton, &chordsButton, &tempoButton })
+        b->onClick = changed;
     words();
     addAndMakeVisible (closeButton);
+}
+
+void MidiExportPopover::setPreview (MidiPreview p, const juce::String& status)
+{
+    preview = std::move (p);
+    previewStatus = status;
+    repaint (viewArea);
 }
 
 void MidiExportPopover::paint (juce::Graphics& g)
@@ -1022,6 +1225,56 @@ void MidiExportPopover::paint (juce::Graphics& g)
     g.setColour (juce::Colour (0xffd8dbe6));
     g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
     g.drawText ("MIDI EXPORT", getLocalBounds().reduced (12, 10).removeFromTop (24), juce::Justification::centredLeft);
+
+    // SPEC-9 note view: one lane per part that has notes, time left to right over the longest part,
+    // pitch bottom to top inside its lane. Drawn from the model only (nothing is analysed here).
+    if (viewArea.isEmpty())
+        return;
+    const auto va = viewArea.toFloat();
+    g.setColour (juce::Colour (0xff0d1018));
+    g.fillRoundedRectangle (va, 3.0f);
+    g.setColour (juce::Colour (0xff2a3040));
+    g.drawRoundedRectangle (va.reduced (0.5f), 3.0f, 1.0f);
+    std::vector<const MidiPreviewPart*> lanes;
+    for (const auto& part : preview.parts)
+        if (part.totalNotes > 0 && ! part.notes.empty())
+            lanes.push_back (&part);
+    if (lanes.empty() || preview.lengthQn <= 0.0)
+    {
+        g.setColour (juce::Colour (0xff8a90a4));
+        g.setFont (juce::FontOptions (10.5f));
+        g.drawText (previewStatus, viewArea.reduced (6, 2), juce::Justification::centred);
+        return;
+    }
+    constexpr float labelW = 52.0f;
+    const int n = (int) lanes.size();
+    const float laneH = (va.getHeight() - 6.0f) / (float) n;
+    const float plotX = va.getX() + 4.0f + labelW, plotW = va.getRight() - 4.0f - plotX;
+    for (int i = 0; i < n; ++i)
+    {
+        const auto& part = *lanes[(std::size_t) i];
+        const float top = va.getY() + 3.0f + laneH * (float) i;
+        g.setColour (juce::Colour (0xffd8dbe6));
+        g.setFont (juce::FontOptions (9.0f));
+        g.drawText (part.label + " " + juce::String (part.totalNotes), juce::Rectangle<float> (va.getX() + 4.0f, top, labelW - 2.0f, laneH),
+                    juce::Justification::centredLeft);
+        int lo = 127, hi = 0;
+        for (const auto& note : part.notes)
+        {
+            lo = juce::jmin (lo, note.pitch);
+            hi = juce::jmax (hi, note.pitch);
+        }
+        const float rowH = juce::jlimit (2.0f, 5.0f, (laneH - 2.0f) / (float) (hi - lo + 1));
+        const float span = juce::jmax (0.0f, laneH - 2.0f - rowH);
+        g.setColour (juce::Colour (0xffe0559a));
+        for (const auto& note : part.notes)
+        {
+            const float x = plotX + plotW * (float) (note.startQn / preview.lengthQn);
+            const float w = juce::jmax (1.5f, plotW * (float) (note.lengthQn / preview.lengthQn));
+            const float t = hi > lo ? (float) (note.pitch - lo) / (float) (hi - lo) : 0.5f;
+            g.fillRect (x, top + 1.0f + span * (1.0f - t), juce::jmin (w, plotX + plotW - x), rowH);
+        }
+    }
 }
 
 void MidiExportPopover::resized()
@@ -1040,6 +1293,7 @@ void MidiExportPopover::resized()
         rows[r][1]->setBounds (row.removeFromRight (colW));
         a.removeFromTop (gap);
     }
+    viewArea = a.removeFromTop (kViewH); // SPEC-9 note view
 }
 
 void HotStepLinkEditor::setMidiPickerOpen (bool open)
@@ -1047,7 +1301,10 @@ void HotStepLinkEditor::setMidiPickerOpen (bool open)
     midiPicker.setVisible (open);
     exportMidiMenuButton.setToggleState (open, juce::dontSendNotification);
     if (open)
+    {
         midiPicker.toFront (false);
+        refreshMidiPreview();
+    }
 }
 
 void HotStepLinkEditor::applyMidiPicker (MidiBuildInputs& in) const
@@ -1185,6 +1442,9 @@ void HotStepLinkEditor::refreshUnderstand()
 
 HotStepLinkEditor::~HotStepLinkEditor()
 {
+    keySaveTimer.stopTimer();
+    keySaveTimer.fire = nullptr;
+    proc.flushDawKey(); // editor closing: a key still waiting on the typing pause is saved now
     proc.apvts.removeParameterListener ("backend", this);
     proc.previewPlay.store (false); // L1: preview stops when the editor closes
     proc.commitTakeDelete(); // no Undo button any more: the pending delete is moved to its Deleted folder (pool thread)
@@ -1213,16 +1473,71 @@ bool HotStepLinkEditor::keyPressed (const juce::KeyPress& k, juce::Component*)
 {
     auto* f = juce::Component::getCurrentlyFocusedComponent();
 #if defined (HSLINK_TEST_HOOKS)
+    if (testFocusOverride != nullptr)
+        f = testFocusOverride;
     const bool noTopLevelKeys = testNoTopLevelKeys.load();
 #else
     const bool noTopLevelKeys = false;
 #endif
-    if (noTopLevelKeys || ! takeEditor.isOpen() || ! takeEditor.isShowing())
+    if (noTopLevelKeys)
         return false;
     for (auto* c = f; c != nullptr; c = c->getParentComponent())
         if (dynamic_cast<juce::TextEditor*> (c) != nullptr)
-            return false; // a text field keeps its own Ctrl+Z
-    return takeEditor.keyPressed (k);
+            return false; // a text field keeps its own keys (Ctrl+Z, arrows, space, S)
+    if (takeEditor.isOpen() && takeEditor.isShowing())
+        return takeEditor.keyPressed (k);
+    if (f != nullptr && (f == &takeList || takeList.isParentOf (f)))
+        return takeListKey (k);
+    return false;
+}
+
+bool HotStepLinkEditor::takeListKey (const juce::KeyPress& k)
+{
+    const int code = k.getKeyCode();
+    const bool plain = ! k.getModifiers().isAnyModifierKeyDown();
+    int dx = 0, dy = 0;
+    if (code == juce::KeyPress::leftKey) dx = -1;
+    else if (code == juce::KeyPress::rightKey) dx = 1;
+    else if (code == juce::KeyPress::upKey) dy = -1;
+    else if (code == juce::KeyPress::downKey) dy = 1;
+    const bool space = plain && code == juce::KeyPress::spaceKey;
+    const bool star = plain && (code == 'S' || code == 's');
+    if (dx == 0 && dy == 0 && ! space && ! star)
+        return false;
+    const auto& keys = takeList.getCellKeys();
+    const auto model = buildTakeModel();
+    juce::String cur;
+    for (const auto& key : keys) // the playing take wins; else the last one the keys acted on
+        if (const auto* c = model.find (key); c != nullptr && c->selected)
+            cur = key;
+    if (cur.isEmpty() && keys.contains (kbTakeKey))
+        cur = kbTakeKey;
+    if (dx != 0 || dy != 0)
+    {
+        const int to = TakeListComponent::keyMoveIndex (keys.indexOf (cur), keys.size(), takeList.getColumns(), dx, dy);
+        if (to < 0 || keys[to] == cur)
+            return true; // at the edge: eaten so focus does not wander
+        kbTakeKey = keys[to];
+        selectTake (kbTakeKey); // auditions it, like a sample browser
+        takeList.scrollToKey (kbTakeKey);
+        return true;
+    }
+    if (cur.isEmpty())
+        cur = keys.isEmpty() ? juce::String() : keys[0];
+    if (cur.isEmpty())
+        return true;
+    kbTakeKey = cur;
+    if (space)
+    {
+        selectTake (cur); // selectTake toggles: the playing take stops, any other starts
+        return true;
+    }
+    if (const auto* c = model.find (cur))
+    {
+        proc.setStarred (c->file, ! c->starred);
+        refreshTakes();
+    }
+    return true;
 }
 
 void HotStepLinkEditor::refreshSyncReadout()
@@ -1233,6 +1548,7 @@ void HotStepLinkEditor::refreshSyncReadout()
         return;
     lastCounter = counter;
     drawnOnce = true;
+    refreshMatchLoopButton();
 
     {
         const juce::String tt = syncTempoCellText (standalone, s), mt = syncMeterCellText (standalone, s),
@@ -1296,12 +1612,43 @@ void HotStepLinkEditor::applyTakesLimit (bool announce)
     }
 }
 
+void HotStepLinkEditor::refreshMatchLoopButton()
+{
+    const auto& s = proc.hostSync;
+    juce::String tip;
+    int n = 0;
+    if (standalone)
+        tip = "Match host loop: not available in the standalone app (no host)";
+    else if (! barsSlider.isEnabled())
+        tip = "Match host loop: Bars is ignored by this generator";
+    else if (! s.hostSyncActive.load (std::memory_order_relaxed))
+        tip = "Match host loop: the host gives no position";
+    else if (! s.loopKnown.load (std::memory_order_relaxed))
+        tip = "Match host loop: the host gives no loop points";
+    else if (! s.isLooping.load (std::memory_order_relaxed))
+        tip = "Match host loop: turn on looping in the host";
+    else
+    {
+        n = DawJobRequest::barsForHostLoop (true, s.loopStartPpq.load (std::memory_order_relaxed),
+                                            s.loopEndPpq.load (std::memory_order_relaxed),
+                                            s.timeSigNum.load (std::memory_order_relaxed),
+                                            s.timeSigDen.load (std::memory_order_relaxed));
+        tip = n > 0 ? "Set Bars to the host loop length (" + juce::String (n) + (n == 1 ? " bar)" : " bars)")
+                    : juce::String ("Match host loop: the host loop is empty");
+    }
+    matchLoopButton.setEnabled (n > 0);
+    if (matchLoopButton.getTooltip() != tip)
+        matchLoopButton.setTooltip (tip);
+}
+
 // Controls the selected backend ignores are greyed with a tooltip; re-enabled on switch.
 void HotStepLinkEditor::applyIgnoredSettings()
 {
     const auto id = proc.getSelectedBackendId();
-    const auto ign = DawJobRequest::ignoredFieldsForBackend (id);
-    auto apply = [&] (juce::Slider& s, juce::uint32 bit)
+    const auto st = proc.daw.getSnapshot();
+    capsSigApplied = capsSignature (st);
+    const auto ign = DawJobRequest::resolveIgnoredFields (id, st, ignFromCaps);
+    auto apply = [&] (auto& s, juce::uint32 bit)
     {
         const bool off = (ign & bit) != 0;
         s.setEnabled (! off);
@@ -1311,6 +1658,12 @@ void HotStepLinkEditor::applyIgnoredSettings()
     apply (guidanceKnob, DawJobRequest::ignGuidance);
     apply (stepsKnob, DawJobRequest::ignSteps);
     apply (variationKnob, DawJobRequest::ignVariation);
+    apply (negativeEditor, DawJobRequest::ignNegative);
+    const bool barsOff = (ign & DawJobRequest::ignBars) != 0;
+    barsSlider.setEnabled (! barsOff);
+    barsSlider.setTooltip (barsOff ? DawJobRequest::barsIgnoredTip (ign)
+                                   : juce::String ("Bar count in the host time signature (4/4 if none); sets the length from BPM and overrides the host loop length. Off = use Duration"));
+    refreshMatchLoopButton();
 }
 
 juce::String HotStepLinkEditor::syncTempoCellText (bool isStandalone, const HostSyncState& s)
@@ -1356,6 +1709,18 @@ juce::String HotStepLinkEditor::syncBarsCellText (bool isStandalone, const HostS
     return juce::String (barOf (ppq));
 }
 
+// Take fit tags: the same gated tempo as Fit to bars and Warp (0 while host sync is off).
+double HotStepLinkEditor::tagHostBpm (bool isStandalone, const HostSyncState& s, double manualBpm)
+{
+    if (isStandalone)
+        return manualBpm;
+#if defined (HSLINK_TEETH_TAG_BPMKNOWN)
+    return s.bpmKnown.load (std::memory_order_relaxed) ? s.bpm.load (std::memory_order_relaxed) : 0.0; // teeth: before e33233cb
+#else
+    return s.tempoForCascade();
+#endif
+}
+
 double HotStepLinkEditor::fitHostBpm (bool isStandalone, const HostSyncState& s, double manualBpm)
 {
     if (isStandalone || ! s.hostSyncActive.load (std::memory_order_relaxed))
@@ -1388,9 +1753,17 @@ juce::String HotStepLinkEditor::syncReadoutText (const HostSyncState& s)
     return t;
 }
 
+juce::String HotStepLinkEditor::capsSignature (const DawStatus& st)
+{
+    if (! st.capsKnown) return "none";
+    return st.capsBackend + ":" + juce::String ((int) st.capsCovered) + ":" + juce::String ((int) st.capsIgnored);
+}
+
 void HotStepLinkEditor::refreshServerStatus()
 {
     const auto st = proc.daw.getSnapshot();
+    if (capsSignature (st) != capsSigApplied)
+        applyIgnoredSettings(); // a new capabilities block (or none) re-drives the grey-out
     const auto url = proc.daw.getBaseUrl();
     juce::String t;
     const auto switching = proc.daw.getSwitchingTo(); // a Generate asked for another backend
@@ -1581,6 +1954,8 @@ void HotStepLinkEditor::refreshTextState()
     lastStateGen = proc.getStateGeneration();
     // No notifications: reloading must not write the values back.
     captionEditor.setText (proc.getCaption(), false);
+    negativeEditor.setText (proc.getNegative(), false);
+    barsSlider.setValue ((double) proc.getBars(), juce::dontSendNotification);
     lyricsEditor.setText (proc.getLyrics(), false);
     const bool inst = proc.getInstrumental();
     instrumentalButton.setToggleState (inst, juce::dontSendNotification);
@@ -1669,7 +2044,81 @@ void HotStepLinkEditor::startJob (int takesOverride, juce::int64 seedOverride)
     if (currentJob == 0 || ! proc.daw.getJob (currentJob, cur) || cur.isFinished())
         currentJob = id;
     ++generateCount; // only a job that went out counts as a generate
+    proc.recordPromptCaption (r.caption); // SPEC-4: only a caption that went out is remembered
     refreshJob();
+}
+
+void HotStepLinkEditor::rebuildTagChips()
+{
+    for (auto* c : tagChips)
+        removeChildComponent (c);
+    tagChips.clear();
+    for (const auto& t : proc.getPromptHistory().tags())
+    {
+        auto* b = tagChips.add (new juce::TextButton (t));
+        b->setTooltip ("Add \"" + t + "\" to the caption");
+        b->onClick = [this, t]
+        {
+            captionEditor.setText (PromptHistory::appendTag (captionEditor.getText(), t), true);
+        };
+        addChildComponent (b);
+    }
+    layoutTagChips();
+}
+
+void HotStepLinkEditor::layoutTagChips()
+{
+    // Left to right in the label row; a chip that does not fit whole is hidden, never cut.
+    auto row = tagChipArea;
+    for (auto* b : tagChips)
+    {
+        const int w = juce::jmin (120, b->getBestWidthForHeight (row.getHeight()) + 6);
+        const bool fits = w <= row.getWidth();
+        b->setVisible (fits && ! row.isEmpty());
+        if (fits)
+        {
+            b->setBounds (row.removeFromLeft (w));
+            row.removeFromLeft (4);
+        }
+        else
+            row = {};
+    }
+}
+
+void HotStepLinkEditor::showPromptHistoryMenu()
+{
+    proc.reloadPromptHistory(); // another instance may have added to it
+    const auto& h = proc.getPromptHistory();
+    juce::PopupMenu m, rm;
+    m.addSectionHeader ("Recent captions");
+    int id = 1;
+    for (const auto& c : h.captions())
+        m.addItem (id++, c.length() > 70 ? c.substring (0, 67) + "..." : c);
+    if (h.captions().isEmpty())
+        m.addItem (-1, "(none yet: captions are kept when a job is sent)", false);
+    m.addSeparator();
+    const auto sel = captionEditor.getHighlightedText().trim();
+    const auto tagText = sel.isNotEmpty() ? sel : captionEditor.getText().trim();
+    m.addItem (1000, "Add \"" + (tagText.length() > 30 ? tagText.substring (0, 27) + "..." : tagText) + "\" as a tag",
+               tagText.isNotEmpty() && tagText.length() <= PromptHistory::kMaxTagChars && h.tags().size() < PromptHistory::kMaxTags);
+    for (int i = 0; i < h.tags().size(); ++i)
+        rm.addItem (2000 + i, h.tags()[i]);
+    m.addSubMenu ("Remove tag", rm, ! h.tags().isEmpty());
+    const auto captions = h.captions();
+    const auto tags = h.tags();
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&promptHistoryButton),
+                     [safe = juce::Component::SafePointer<HotStepLinkEditor> (this), captions, tags, tagText] (int r)
+    {
+        if (safe == nullptr || r == 0)
+            return;
+        if (r >= 1 && r <= captions.size())
+            safe->captionEditor.setText (captions[r - 1], true);
+        else if (r == 1000)
+            safe->proc.addPromptTag (tagText);
+        else if (r >= 2000 && r - 2000 < tags.size())
+            safe->proc.removePromptTag (tags[r - 2000]);
+        safe->rebuildTagChips();
+    });
 }
 
 void HotStepLinkEditor::startMoreLike (const juce::String& key)
@@ -1792,9 +2241,11 @@ void HotStepLinkEditor::refreshSource()
     if (! refHintSeen && proc.firstCaptureDone())
         dismissRefHint(); // first capture: same as a click (the flag is already saved, no second write)
     sourceWave.setRecording (proc.isRecordingSource());
-    sourceWave.setSource (proc.getSourceFile(), proc.getSourceLengthS(), proc.getSourceBpm());
+    sourceWave.setSource (proc.getSourceFile(), proc.getSourceLengthS(), proc.getSourceBpm(),
+                          proc.sourceIsLoadedFile());
     sourceWave.poll();
     refreshCaptureNow();
+    refreshGrab();
     const auto t = proc.getSourceStateText();
     if (t != lastSourceText)
     {
@@ -1825,10 +2276,11 @@ void HotStepLinkEditor::refreshCaptureNow()
     {
         const double bpm = proc.getSourceBpm(), len = proc.getSourceLengthS();
         const int num = juce::jmax (1, proc.hostSync.timeSigNum.load (std::memory_order_relaxed));
+        const juce::String kind = proc.sourceIsLoadedFile() ? "LOADED" : "CAPTURED";
         if (proc.getSourceFile() != juce::File() && bpm > 0.0 && len > 0.0)
-            t = "CAPTURED " + juce::String (juce::roundToInt (len * bpm / 60.0 / num)) + " BARS";
+            t = kind + " " + juce::String (juce::roundToInt (len * bpm / 60.0 / num)) + " BARS";
         else if (proc.getSourceFile() != juce::File())
-            t = "CAPTURED";
+            t = kind;
         tip = "Press ARM, then play the host: the take stops at the loop end or transport stop";
     }
     if (captureNowButton.getButtonText() != t)
@@ -1836,6 +2288,38 @@ void HotStepLinkEditor::refreshCaptureNow()
     captureNowButton.setEnabled (rec);
     if (captureNowButton.getTooltip() != tip)
         captureNowButton.setTooltip (tip);
+}
+
+void HotStepLinkEditor::refreshGrab()
+{
+    // The switch follows the processor (it can also be turned off elsewhere, and a new editor starts from it).
+    const bool listening = proc.isListening();
+    if (listenButton.getToggleState() != listening)
+        listenButton.setToggleState (listening, juce::dontSendNotification);
+    bool can = listening && ! proc.isArmed() && ! proc.isRecordingSource();
+#if defined (HSLINK_TEST_HOOKS)
+    if (testGrabMutant.load() == 2)
+        can = true;
+#endif
+    grabButton.setEnabled (can);
+    const juce::String tip = ! listening ? "Turn LISTEN on and play the host: GRAB then keeps the last 4 bars, ending on the last bar line"
+                           : proc.isArmed() || proc.isRecordingSource() ? "A capture is running: stop it first"
+                           : "Keep the last 4 bars the host played, ending on the last bar line, as the source";
+    if (grabButton.getTooltip() != tip)
+        grabButton.setTooltip (tip);
+}
+
+void HotStepLinkEditor::doGrab()
+{
+    const auto r = proc.grabLastBars (4);
+    refreshSource(); // the new source shows in the waveform and the state line first, then the note
+    if (! r.ok)
+        jobLabel.setText ("Grab refused: " + r.reason, juce::dontSendNotification);
+    else if (r.partial())
+        jobLabel.setText ("Grabbed " + juce::String ((double) r.frames * 4.0 / (double) juce::jmax<juce::int64> (1, r.wanted), 1)
+                              + " of 4 bars (not enough heard yet)", juce::dontSendNotification);
+    else
+        jobLabel.setText ("Grabbed the last 4 bars", juce::dontSendNotification);
 }
 
 void HotStepLinkEditor::useSourceFile (const juce::File& f)
@@ -2043,6 +2527,7 @@ void HotStepLinkEditor::refreshQueue()
         c.id = j.localId;
         c.caption = j.request.caption.isEmpty() ? juce::String ("(no caption)") : j.request.caption;
         c.state = QueueListComponent::stateLabel (j);
+        c.eta = QueueListComponent::rowEta (j, juce::Time::currentTimeMillis());
         c.takes = j.takeFiles.size();
         c.takeCount = j.request.takes;
         c.removable = DawWorker::isWaiting (j) && ! j.cancelRequested;
@@ -2203,7 +2688,9 @@ void HotStepLinkEditor::refreshTakes()
             }
         }
     }
-    takeList.setTakes (takeModel.shown(),
+    takeList.setTakes (TakeGrid::arrange (takeModel.shown(),
+                                          (TakeGrid::SortMode) juce::jlimit (0, 2, takeSortBox.getSelectedId() - 1),
+                                          takeStarredOnly.getToggleState()),
                        "Not saved: could not write to " + notice.stableFolder
                            + ". Kept in a temporary folder; you can still audition it and use Export WAV."
                              " Dragging to the DAW is off until it is saved.");
@@ -2308,6 +2795,8 @@ void HotStepLinkEditor::refreshTakes()
             midiDrag.setEnabled (canDrag);
             midiDrag.repaint();
         }
+        if (midiPicker.isVisible() && ! midiBusy && sel != lastPreviewSel)
+            refreshMidiPreview(); // SPEC-9: another take is selected while the picker is open
     }
     const float g = proc.audition.lastGain.load (std::memory_order_relaxed);
     if (std::abs (g - lastGainShown) > 1.0e-3f)
@@ -2349,6 +2838,36 @@ void HotStepLinkEditor::confirmRemoveFromCollection (const CollectionItem& item)
     });
 }
 
+void HotStepLinkEditor::editCollectionTags (const CollectionItem& item)
+{
+    // Async only, like the remove question: a blocking modal loop is not safe inside a plugin.
+    auto* w = new juce::AlertWindow ("Tags for " + item.name,
+                                     "Words to find this take by, separated by commas (up to "
+                                         + juce::String (CollectionStore::kMaxUserTags) + ").",
+                                     juce::MessageBoxIconType::NoIcon, this);
+    w->addTextEditor ("tags", CollectionStore::userTagsText (item.userTags), {});
+    w->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    juce::Component::SafePointer<HotStepLinkEditor> safe (this);
+    juce::Component::SafePointer<juce::AlertWindow> win (w);
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([safe, win, item] (int result)
+    {
+        if (safe == nullptr || result != 1 || win == nullptr)
+            return;
+        safe->applyCollectionTags (item, win->getTextEditorContents ("tags"));
+    }), true);
+}
+
+void HotStepLinkEditor::applyCollectionTags (const CollectionItem& item, const juce::String& text)
+{
+    const bool ok = proc.setCollectionTags (item, text);
+    const auto tags = CollectionStore::parseUserTags (text);
+    collectionPanel.showNote (ok ? (tags.isEmpty() ? "Tags cleared for " + item.name
+                                                   : "Tags for " + item.name + ": " + CollectionStore::userTagsText (tags))
+                                 : "Could not save the tags of " + item.name,
+                              ! ok);
+}
+
 bool HotStepLinkEditor::openTakeEditor()
 {
     // The selected cell, looked up now; the panel is keyed by the take's temp file.
@@ -2376,6 +2895,7 @@ bool HotStepLinkEditor::openTakeEditor()
                 t.warpMarkers = e.warpMarkers; // C1: the stored warp
                 t.warpMarkersEdited = e.warpMarkersEdited;
                 t.warpTagBpm = e.warpTagBpm;
+                t.slicesText = e.slicesText; // slicing: the stored slice markers
             }
         if (cell.tempoState == HslinkTakeEntry::tempoMeasured)
             t.tempo = cell.tempo; // F1: AUTO-WARP tracks beats on its onsets
@@ -2383,6 +2903,7 @@ bool HotStepLinkEditor::openTakeEditor()
         if ((cell.tempoState == HslinkTakeEntry::tempoMeasured && cell.tempo.valid)
             || cell.tempoState == HslinkTakeEntry::tempoEstimated)
             t.takeBpm = cell.tempo.bpm > 0.0 ? cell.tempo.bpm : 0.0; // Fit to bars opens on the take tempo
+        takeEditor.setAutoWarpOnOpen (HotStepLinkProcessor::loadAutoWarpOnOpen()); // 30374d77 step 2: Raw unless the stored mode says Auto-Warp
         takeEditor.open (t);
 #if defined (HSLINK_TEST_HOOKS)
         if (testKeyRevealMutant != 6) // teeth 6: the take editor leaves the key shown
@@ -2414,8 +2935,7 @@ TakeGrid::Model HotStepLinkEditor::buildTakeModel()
     // Fit to bars at the host tempo (standalone: the manual BPM). The take tempo is the
     // measured one only; the asked-for tempo is the host tempo and would say nothing.
     const auto& hs = proc.hostSync;
-    const double hostBpm = standalone ? manualBpm.getValue()
-                                      : (hs.bpmKnown.load (std::memory_order_relaxed) ? hs.bpm.load (std::memory_order_relaxed) : 0.0);
+    const double hostBpm = tagHostBpm (standalone, hs, manualBpm.getValue());
     const int beatsPerBar = juce::jmax (1, hs.timeSigNum.load (std::memory_order_relaxed));
     for (auto& c : m.cells)
     {
@@ -2482,7 +3002,106 @@ juce::File HotStepLinkEditor::dragFileFor (const juce::String& key)
     // take is refused. A lasting file removed by hand is left to the host to report.
     const auto model = buildTakeModel();
     const auto* c = model.find (key);
-    return c != nullptr && c->dragAllowed ? warpedFileFor (c->temp, c->stable) : juce::File();
+    if (c == nullptr || ! c->dragAllowed)
+        return juce::File();
+    const auto f = warpedFileFor (c->temp, c->stable);
+    // Card 96f2fb35 slice 1: a take with a confident downbeat goes out with a lead-in so
+    // bar 1 sits on the host bar line it is dropped on (pick B, no audio lost). Slice 3 (FIT):
+    // the same for a warped render (Warp to host, Fit): the downbeat is carried through the
+    // markers and the pad is worked out at the tempo the render plays at.
+    if (c->tempoState != HslinkTakeEntry::tempoMeasured || ! c->tempo.valid)
+        return f;
+    // The grid the bar line is taken from: the estimate's own, or, when the take's tempo is a
+    // file name, host or Fit to bars tempo the estimate is a 2:1, 1:2, 3:2 or 2:3 pulse of, the
+    // bar of that tempo with its rephased beat 1 (the grid the take editor shows). A warped
+    // render follows the open editor's Fit to bars tempo, as its grid does.
+    const bool warped = f != c->stable;
+#if defined (HSLINK_TEST_HOOKS)
+    const bool fitInDrag = ! noFitBarsDragForTest;
+#else
+    const bool fitInDrag = true;
+#endif
+    const auto cell = warped && fitInDrag ? withFitBars (*c, takeEditor.userFitBpm()) : *c;
+    const auto grid = TempoResolve::dragGridOf (cell.tempo, cell.resolved);
+    const double db = TempoResolve::downbeatOffsetToApply (grid.downbeatSec, (double) c->tempo.level,
+                                                           TempoResolve::kDownbeatConfidence);
+    if (db == 0.0)
+        return f;
+    juce::File aligned;
+    if (! warped)
+        aligned = downbeatAlignedFileFor (f, db, grid.bpm);
+    else
+    {
+        const auto markers = takeEditor.effectiveWarp(); // the markers warpedFileFor rendered with
+        if (! markers.empty())
+            aligned = downbeatAlignedFileFor (f, db, takeEditor.warpResultBpm(), markers);
+    }
+    return aligned != juce::File() ? aligned : f;
+}
+
+juce::File HotStepLinkEditor::downbeatAlignedFileFor (const juce::File& src, double downbeatSec, double bpm,
+                                                      const std::vector<WarpMarkers::Marker>& warp)
+{
+#if defined (HSLINK_TEST_HOOKS)
+    if (noDownbeatPadForTest)
+        return {};
+#endif
+    if (src == juce::File())
+        return {};
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (new juce::FileInputStream (src), true));
+    if (rd == nullptr || rd->lengthInSamples <= 0)
+        return {};
+    const double sr = rd->sampleRate;
+    // A warped render: bar 1 is where the warp put the measured downbeat (1.2x slower: 20 percent later).
+    bool mapDownbeat = ! warp.empty();
+#if defined (HSLINK_TEST_HOOKS)
+    if (noDownbeatWarpMapForTest)
+        mapDownbeat = false;
+#endif
+    const double dbAt = mapDownbeat ? WarpMarkers::mapSecToDst (warp, downbeatSec, sr) : downbeatSec;
+    const auto pad = TempoResolve::pickupPadFrames (dbAt, bpm, DawJobRequest::kBeatsPerBar, sr);
+    if (pad <= 0 || rd->lengthInSamples + pad > (juce::int64) std::numeric_limits<int>::max())
+        return {};
+    juce::String sig (src.getFullPathName());
+    sig << ";" << src.getSize() << ";" << src.getLastModificationTime().toMilliseconds() << ";" << pad << ";" << bpm;
+    const auto root = proc.getStableRoot();
+    const auto dir = root.getSiblingFile (root.getFileName() + "_aligned");
+    const auto out = dir.getChildFile (src.getFileNameWithoutExtension() + "_bar1_" + juce::String::toHexString (sig.hashCode64()) + ".wav");
+    if (out.existsAsFile())
+        return out;
+    const int len = (int) rd->lengthInSamples, p = (int) pad;
+    juce::AudioBuffer<float> buf ((int) rd->numChannels, len + p);
+    buf.clear();
+    rd->read (&buf, p, len, 0, true, true);
+    rd.reset();
+    if (! dir.createDirectory())
+        return {};
+    const auto part = out.withFileExtension ("wavpart");
+    part.deleteFile();
+    {
+        std::unique_ptr<juce::OutputStream> os (part.createOutputStream());
+        if (os == nullptr)
+            return {};
+        auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions {}
+                                              .withSampleRate (sr)
+                                              .withNumChannels (buf.getNumChannels())
+                                              .withBitsPerSample (32)
+                                              .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint));
+        if (w == nullptr || ! w->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples()))
+        {
+            w.reset();
+            part.deleteFile();
+            return {};
+        }
+    }
+    WavTempoTag::inject (part, bpm);
+    if (! part.moveFileTo (out))
+    {
+        part.deleteFile();
+        return out.existsAsFile() ? out : juce::File();
+    }
+    return out;
 }
 
 juce::File HotStepLinkEditor::warpedFileFor (const juce::File& temp, const juce::File& src)
@@ -2685,6 +3304,47 @@ juce::StringArray HotStepLinkEditor::midiFilesForSelection() const
     for (const auto& path : lastMidiFiles)
         if (juce::File (path).existsAsFile())
             out.add (path);
+    return out;
+}
+
+MidiPreview buildMidiPreview (const MidiBuildResult& built, int mutant)
+{
+    MidiPreview out;
+    const struct { const juce::File* f; const char* label; } slots[] = {
+        { &built.combined, "multitrack" }, { &built.hits, "hits" }, { &built.notes, "melody" },
+        { &built.chords, "chords" }, { &built.tempo, "tempo" } };
+    for (const auto& s : slots)
+    {
+        if (*s.f == juce::File())
+            continue;
+        MidiPreviewPart part;
+        part.label = s.label;
+        juce::FileInputStream in (*s.f);
+        juce::MidiFile mf;
+        if (mutant != 1 && in.openedOk() && mf.readFrom (in) && mf.getTimeFormat() > 0)
+        {
+            const double tpq = (double) mf.getTimeFormat();
+            for (int t = 0; t < mf.getNumTracks(); ++t)
+            {
+                juce::MidiMessageSequence seq (*mf.getTrack (t));
+                seq.updateMatchedPairs();
+                for (int i = 0; i < seq.getNumEvents(); ++i)
+                {
+                    const auto* ev = seq.getEventPointer (i);
+                    if (! ev->message.isNoteOn())
+                        continue;
+                    const double start = ev->message.getTimeStamp() / tpq;
+                    const double end = ev->noteOffObject != nullptr ? ev->noteOffObject->message.getTimeStamp() / tpq : start;
+                    ++part.totalNotes;
+                    part.lengthQn = juce::jmax (part.lengthQn, end);
+                    if ((int) part.notes.size() < MidiPreview::maxNotesPerPart)
+                        part.notes.push_back ({ start, juce::jmax (0.0, end - start), ev->message.getNoteNumber() });
+                }
+            }
+        }
+        out.lengthQn = juce::jmax (out.lengthQn, part.lengthQn);
+        out.parts.push_back (std::move (part));
+    }
     return out;
 }
 
@@ -2991,6 +3651,19 @@ bool HotStepLinkEditor::midiInputsForSelection (MidiBuildInputs& in)
     return true;
 }
 
+// What a preview (and its files) was built for: the take file and every setting that changes the notes.
+static juce::String midiBuildSig (const MidiBuildInputs& in)
+{
+    juce::String k;
+    k << in.src.getFullPathName() << '|' << in.src.getSize() << '|' << in.src.getLastModificationTime().toMilliseconds()
+      << '|' << (int) in.drums << (int) in.melody << (int) in.chords << (int) in.tempo << (int) in.combined << in.chordMode
+      << '|' << in.quantDiv << ',' << in.quantStrength << '|' << in.regionStart << ',' << in.regionEnd
+      << '|' << in.grid.bpm << ',' << in.grid.downbeatSec << ',' << (int) in.hasTempo << '|' << in.markers.size();
+    for (const auto& m : in.markers)
+        k << ',' << (juce::int64) m.srcFrame << ':' << (juce::int64) m.dstFrame;
+    return k;
+}
+
 void HotStepLinkEditor::exportMidi()
 {
     const auto sel = proc.audition.getSelected();
@@ -3014,15 +3687,24 @@ void HotStepLinkEditor::exportMidi()
     const bool midiSync = false;
 #endif
     const bool sync = midiSync;
-    auto work = [safe, sel, in, sync]
+#if defined (HSLINK_TEST_HOOKS)
+    const int pvMutant = midiPreviewMutantForTest;
+#else
+    const int pvMutant = 0;
+#endif
+    const auto sig = midiBuildSig (in);
+    auto work = [safe, sel, in, sync, pvMutant, sig]
     {
         const auto r = buildMidiFiles (in, in.src.getParentDirectory());
-        auto done = [safe, sel, r]
+        const auto pv = std::make_shared<MidiPreview> (r.err.isEmpty() ? buildMidiPreview (r, pvMutant) : MidiPreview());
+        auto done = [safe, sel, r, pv, sig]
         {
             if (safe == nullptr)
                 return;
             auto& ed = *safe;
             ed.midiBusy = false;
+            if (r.err.isEmpty())
+                ed.setMidiPreviewResult (*pv, r, sig); // the picker shows what this export wrote
             ed.lastMidiSelection = sel;
             ed.lastMidiTempo = r.tempo;
             ed.lastMidiHits = r.hits;
@@ -3038,6 +3720,7 @@ void HotStepLinkEditor::exportMidi()
             {
                 ed.jobLabel.setText ("MIDI export failed", juce::dontSendNotification);
                 ed.collectionPanel.showNote ("MIDI export failed: " + r.err, true, 8000);
+                ed.midiBuildEnded();
                 return;
             }
             const auto first = r.files().getFirst();
@@ -3049,6 +3732,7 @@ void HotStepLinkEditor::exportMidi()
                                  juce::dontSendNotification);
             ed.collectionPanel.showNote (note, false, 8000);
             ed.showExportResult (first, names);
+            ed.midiBuildEnded();
         };
         if (sync)
             done();
@@ -3063,6 +3747,47 @@ void HotStepLinkEditor::exportMidi()
 
 bool HotStepLinkEditor::buildMidiForDrag()
 {
+    return startMidiTempBuild (true);
+}
+
+void HotStepLinkEditor::refreshMidiPreview()
+{
+    if (! midiPicker.isVisible())
+        return;
+    const auto sel = proc.audition.getSelected();
+    lastPreviewSel = sel;
+    MidiBuildInputs in;
+    if (sel == juce::File() || ! midiInputsForSelection (in))
+    {
+        lastMidiSig = {};
+        midiPicker.setPreview ({}, "Select a take to preview");
+        return;
+    }
+    applyMidiPicker (in);
+    if (midiBuildSig (in) == lastMidiSig)
+        return;               // the notes shown are already those of these settings
+    if (midiBusy)
+    {
+        midiPreviewDirty = true; // run again when the build in flight ends
+        return;
+    }
+    startMidiTempBuild (false);
+}
+
+void HotStepLinkEditor::midiBuildEnded()
+{
+    if (midiPreviewDirty && ! midiBusy)
+    {
+        midiPreviewDirty = false;
+        refreshMidiPreview();
+    }
+}
+
+// The chip's build (forDrag) and the picker's preview build are the same call: buildMidiFiles into a
+// fresh temp folder, then buildMidiPreview reads those files back. The chip drags exactly the files
+// the preview shows, and Export MIDI writes them with the same builder.
+bool HotStepLinkEditor::startMidiTempBuild (bool forDrag)
+{
     const auto sel = proc.audition.getSelected();
     if (sel == juce::File() || midiBusy)
         return false;
@@ -3070,14 +3795,26 @@ bool HotStepLinkEditor::buildMidiForDrag()
     if (! midiInputsForSelection (in))
         return false;
     applyMidiPicker (in); // the drag chip carries the same files as Export MIDI
+    const auto sig = midiBuildSig (in);
     midiBusy = true;
     exportMidiButton.setEnabled (false);
-    jobLabel.setText ("Building MIDI for drag...", juce::dontSendNotification);
+    if (forDrag)
+        jobLabel.setText ("Building MIDI for drag...", juce::dontSendNotification);
+    else
+        midiPicker.setPreview ({}, "Building preview...");
+#if defined (HSLINK_TEST_HOOKS)
+    const int pvMutant = midiPreviewMutantForTest;
+    const bool sync = ! forDrag && midiSyncForTest;
+#else
+    const int pvMutant = 0;
+    const bool sync = false;
+#endif
     juce::Component::SafePointer<HotStepLinkEditor> safe (this);
-    juce::Thread::launch ([safe, sel, in]
+    auto work = [safe, sel, in, sig, forDrag, pvMutant, sync]
     {
         const auto r = buildMidiFiles (in, midiDragTempDir());
-        juce::MessageManager::callAsync ([safe, sel, r]
+        auto pv = std::make_shared<MidiPreview> (r.err.isEmpty() ? buildMidiPreview (r, pvMutant) : MidiPreview());
+        auto done = [safe, sel, r, sig, forDrag, pv]
         {
             if (safe == nullptr)
                 return;
@@ -3094,17 +3831,45 @@ bool HotStepLinkEditor::buildMidiForDrag()
                 for (const auto& f : r.files())
                     ed.lastMidiFiles.add (f.getFullPathName());
                 files = ed.midiFilesForSelection();
-                ed.jobLabel.setText ("MIDI ready to drag", juce::dontSendNotification);
+                ed.jobLabel.setText (forDrag ? "MIDI ready to drag" : "MIDI preview ready", juce::dontSendNotification);
+                ed.setMidiPreviewResult (*pv, r, sig);
             }
             else
             {
                 ed.jobLabel.setText ("MIDI build failed", juce::dontSendNotification);
                 ed.collectionPanel.showNote ("MIDI build failed: " + r.err, true, 8000);
+                ed.lastMidiSig = sig; // do not retry the same failing settings every refresh
+                ed.midiPicker.setPreview ({}, "Preview failed");
             }
-            ed.midiDrag.buildFinished (files);
-        });
-    });
+            if (forDrag)
+                ed.midiDrag.buildFinished (files);
+            ed.midiBuildEnded();
+        };
+        if (sync)
+            done();
+        else
+            juce::MessageManager::callAsync (done);
+    };
+    if (sync)
+        work();
+    else
+        juce::Thread::launch (work);
     return true;
+}
+
+// Message thread: shows the preview of a finished build and remembers what it was built for.
+void HotStepLinkEditor::setMidiPreviewResult (const MidiPreview& pv, const MidiBuildResult& r, const juce::String& sig)
+{
+    lastMidiSig = sig;
+    juce::String status;
+    if (pv.totalNotes() == 0)
+    {
+        status = r.skipped.isEmpty() ? juce::String ("No notes in the selected parts")
+                                     : "No notes (" + r.skipped.joinIntoString ("; ") + ")";
+        if (r.files().isEmpty())
+            status = "Nothing selected to write";
+    }
+    midiPicker.setPreview (pv, status);
 }
 
 void MidiDragChip::paint (juce::Graphics& g)
@@ -3182,6 +3947,14 @@ juce::String HotStepLinkEditor::keySaveNoteTextFor (float availWidth)
     return {};
 }
 
+void HotStepLinkEditor::flushKeySave()
+{
+    keySaveTimer.stopTimer();
+    bool saveTried = false;
+    const bool stored = proc.flushDawKey (&saveTried);
+    noteKeySave (saveTried, stored);
+}
+
 void HotStepLinkEditor::noteKeySave (bool saveTried, bool stored)
 {
     // Never reads or shows the key: only whether the save was tried and what it returned.
@@ -3215,7 +3988,7 @@ void HotStepLinkEditor::dismissRefHint()
         HotStepLinkProcessor::saveRefHintSeen();
     }
     sourceWave.setRefHint (false, standalone);
-    sourceWave.setTooltip ("Captured source clip (repaint / lego)");
+    sourceWave.setTooltip ("Source clip, captured or loaded (repaint / lego)");
 }
 
 // Only ACE-Step reads reference audio (src_audio): repaint, lego and the strength box lock
@@ -3487,9 +4260,9 @@ void HotStepLinkEditor::paint (juce::Graphics& g)
     const int inset = 12;
     paintSection (g, genPlate.reduced (inset, 0).withTop (genPlate.getY() + 8).withHeight (20), "Generate", -1);
     // Mockup A right column: TAKES on top, QUEUE under it. PREVIEW sits under GENERATE.
-    paintSection (g, queuePlate.reduced (inset, 0).withY (jobCard.getY() - 22).withHeight (20), "Queue",
+    paintSection (g, queuePlate.reduced (inset, 0).withY (jobCard.getY() - 22).withHeight (20), "Active",
                   queueList.getNumActiveCards());
-    paintSection (g, queuePlate.reduced (inset, 0).withY (takeList.getY() - 22).withHeight (20).withTrimmedRight (100),
+    paintSection (g, queuePlate.reduced (inset, 0).withY (takeSortBox.getY() - 22).withHeight (20).withTrimmedRight (100),
                   "Takes", takeList.getNumCells());
     paintSection (g, previewHeaderArea(), "Preview", -1);
 
@@ -3803,7 +4576,19 @@ void HotStepLinkEditor::resized()
         // SOURCE panel (Mockup A): waveform card, then ARM (plugin) / Drop WAV (standalone).
         // The waveform gives way on short windows so the rows under it stay whole;
         // kBelowSource is everything removed from a below this line.
-        const int kBelowSource = 6 + 28 + 20 + 24 + 46 + 6 + 24 + 96 + 6 + 24 + 50 + 8 + 28;
+        int kBelowSource = 6 + 28 + 20 + 24 + 46 + 6 + 24 + 96 + 6 + 24 + 50 + 8 + 28;
+        // LISTEN | GRAB row (plugin only). It gives way, whole, on a plate too short to keep the source
+        // waveform at its 60 px floor with the row in: below the minimum window, never reachable by resizing.
+        const int kGrabRow = 6 + 28;
+        showGrabRow = ! standalone && a.getHeight() - kBelowSource - 60 >= kGrabRow;
+        int grabRowH = showGrabRow ? kGrabRow : 0;
+#if defined (HSLINK_TEST_HOOKS)
+        if (testGrabMutant.load() == 1)
+            grabRowH = 0; // teeth: the row is placed but not reserved
+#endif
+        listenButton.setVisible (showGrabRow);
+        grabButton.setVisible (showGrabRow);
+        kBelowSource += grabRowH;
         sourcePanel = a.removeFromTop (juce::jlimit (60, 104, a.getHeight() - kBelowSource));
         sourceWave.setBounds (sourcePanel.reduced (6));
         a.removeFromTop (6);
@@ -3835,6 +4620,14 @@ void HotStepLinkEditor::resized()
                 br.removeFromLeft (gap);
                 captureNowButton.setBounds (br);
             }
+        }
+        if (showGrabRow)
+        {
+            a.removeFromTop (6);
+            auto gr = a.removeFromTop (28);
+            listenButton.setBounds (gr.removeFromLeft ((gr.getWidth() - gap) / 2));
+            gr.removeFromLeft (gap);
+            grabButton.setBounds (gr);
         }
         sourceLabel.setBounds (a.removeFromTop (20));
         a.removeFromTop (24); // painted HOST SYNC header
@@ -3915,6 +4708,22 @@ void HotStepLinkEditor::resized()
         a.removeFromTop (6);
         field (a, captionCaption, captionEditor, 34);
         {
+            // SPEC-4: History button and tag chips share the caption label row.
+            auto capRow = captionCaption.getBounds();
+            promptHistoryButton.setBounds (capRow.removeFromRight (60));
+            captionCaption.setBounds (capRow.removeFromLeft (56));
+            tagChipArea = capRow.reduced (4, 0);
+            layoutTagChips();
+        }
+        {
+            // Avoid caption inline left of its field: one 26 px row, 16 px back to PREVIEW.
+            auto ar = a.removeFromTop (26);
+            negativeCaption.setBounds (ar.removeFromLeft (48));
+            ar.removeFromLeft (gap);
+            negativeEditor.setBounds (ar);
+            a.removeFromTop (8);
+        }
+        {
             auto lc = a.removeFromTop (16);
             instrumentalButton.setBounds (lc.removeFromRight (110));
             lyricsCaption.setBounds (lc);
@@ -3923,11 +4732,11 @@ void HotStepLinkEditor::resized()
         }
 
         auto row = a.removeFromTop (16 + 26);
-        const int cols = standalone ? 3 : 2;
+        const int cols = standalone ? 4 : 3;
         const int cw = (row.getWidth() - gap * (cols - 1)) / cols;
-        auto cell = [&] (juce::Label* cap, juce::Component& c)
+        auto cell = [&] (juce::Label* cap, juce::Component& c, int w = -1)
         {
-            auto col = row.removeFromLeft (cw);
+            auto col = row.removeFromLeft (w < 0 ? cw : w);
             row.removeFromLeft (gap);
             if (cap != nullptr)
                 cap->setBounds (col.removeFromTop (16));
@@ -3938,7 +4747,26 @@ void HotStepLinkEditor::resized()
         if (standalone)
             cell (&bpmCaption, manualBpm);
         cell (&durationCaption, durationSlider);
-        cell (&takesCaption, takesSlider);
+        {
+            // Bars cell borrows width from Takes so the Loop button always fits (never hidden).
+            const int need = StepperSlider::kW + kMatchLoopGap + kMatchLoopW;
+            const int rest = row.getWidth() - gap; // Bars + Takes share this
+            const int barsW = juce::jlimit (juce::jmin (cw, rest / 2), juce::jmax (cw, rest - 60), need);
+            cell (&barsCaption, barsSlider, barsW);
+        }
+        {
+            // Stepper keeps its fixed 24+54+24 px width and 24 px height at every window width.
+            const auto bb = barsSlider.getBounds();
+            // At narrow widths the stepper shrinks; the Loop button is never hidden.
+            const int stepW = juce::jlimit (0, StepperSlider::kW, bb.getWidth() - kMatchLoopGap - kMatchLoopW);
+            barsSlider.setBounds (bb.getX(), bb.getCentreY() - StepperSlider::kH / 2,
+                                  stepW, StepperSlider::kH);
+            // Match-loop button sits right of the stepper, same 24 px height, inside the cell.
+            const auto sb = barsSlider.getBounds();
+            matchLoopButton.setVisible (true);
+            matchLoopButton.setBounds (sb.getRight() + kMatchLoopGap, sb.getY(), kMatchLoopW, StepperSlider::kH);
+        }
+        cell (&takesCaption, takesSlider, row.getWidth());
         a.removeFromTop (8);
         // Knob row (Mockup A): GUIDANCE, STEPS, VARIATION; labels painted above each knob
         knobPanel = a.removeFromTop (98);
@@ -4098,6 +4926,14 @@ void HotStepLinkEditor::resized()
             jobLabel.setBounds (jobCard.getX() + 6, jobCard.getY() + 34, jobCard.getWidth() - 12, jobCard.getHeight() - 36);
         }
         a.removeFromBottom (8 + 22); // painted QUEUE header above the job card
+        {
+            // SPEC-2: sort + starred-only row on top of the TAKES list.
+            auto fr = a.removeFromTop (24);
+            takeSortBox.setBounds (fr.removeFromLeft (juce::jmin (140, fr.getWidth() / 2)));
+            fr.removeFromLeft (gap);
+            takeStarredOnly.setBounds (fr.removeFromLeft (juce::jmin (120, fr.getWidth())));
+            a.removeFromTop (4);
+        }
         takeList.setBounds (a);
     }
     repaint();
@@ -4107,6 +4943,11 @@ void HotStepLinkEditor::resized()
 juce::String QueueListComponent::stateLabel (const DawJob& j)
 {
     return DawJob::label (j); // one source, shared with the job card header
+}
+
+juce::String QueueListComponent::rowEta (const DawJob& j, juce::int64 nowMs)
+{
+    return DawJob::etaText (j, nowMs).trim();
 }
 
 void QueueListComponent::setCards (const std::vector<Card>& c, int selectedId)
@@ -4165,6 +5006,12 @@ void QueueListComponent::paint (juce::Graphics& g)
                     juce::Justification::centredRight);
         g.setColour (stc);
         g.drawText (c.state, in.removeFromRight (60), juce::Justification::centredRight);
+        if (c.eta.isNotEmpty())
+        {
+            g.setColour (kDim);
+            g.drawText (c.eta, in.removeFromRight (juce::jmin (110, in.getWidth() / 2)),
+                        juce::Justification::centredRight, true);
+        }
         g.setColour (kText);
         g.setFont (juce::FontOptions (11.0f));
         g.drawText ("#" + juce::String (c.id) + " " + c.caption.replaceCharacters ("\r\n", "  "), in,
@@ -4722,7 +5569,7 @@ void TakeListComponent::paint (juce::Graphics& g)
     {
         g.setColour (kDim);
         g.setFont (juce::FontOptions (12.0f));
-        g.drawText ("Takes appear here when a job finishes", getLocalBounds(), juce::Justification::centred);
+        g.drawFittedText (kEmptyHint, getLocalBounds().reduced (8, 0), juce::Justification::centred, 2, 1.0f);
     }
 }
 
@@ -4730,6 +5577,19 @@ void TakeListComponent::resized()
 {
     viewport.setBounds (getLocalBounds());
     layoutCells();
+}
+
+void TakeListComponent::scrollToKey (const juce::String& key)
+{
+    const int i = current.indexOf (key);
+    if (i < 0)
+        return;
+    const int top = (i / getColumns()) * kCellH;
+    const int y = viewport.getViewPositionY(), h = viewport.getViewHeight();
+    if (top < y)
+        viewport.setViewPosition (0, top);
+    else if (top + kCellH > y + h)
+        viewport.setViewPosition (0, top + kCellH - h);
 }
 
 void TakeListComponent::layoutCells()
@@ -4745,10 +5605,20 @@ void TakeListComponent::layoutCells()
 }
 
 //==============================================================================
+juce::String CollectionRow::tooltipFor (const CollectionItem& it)
+{
+    if (it.sidecarMissing)
+        return "No info file next to this WAV: the details were read from the audio file";
+    juce::String t = it.caption;
+    if (! it.userTags.isEmpty())
+        t << (t.isEmpty() ? "" : "\n") << "Tags: " << CollectionStore::userTagsText (it.userTags);
+    t << (t.isEmpty() ? "" : "\n") << "Right-click to edit tags";
+    return t;
+}
+
 CollectionRow::CollectionRow (const CollectionItem& it) : item (it)
 {
-    setTooltip (it.sidecarMissing ? juce::String ("No info file next to this WAV: the details were read from the audio file")
-                                  : it.caption);
+    setTooltip (tooltipFor (it));
 }
 
 CollectionRow::Zone CollectionRow::zoneAt (juce::Point<int> p) const
@@ -4817,7 +5687,11 @@ void CollectionRow::paint (juce::Graphics& g)
 
 void CollectionRow::mouseDown (const juce::MouseEvent& e)
 {
-    pressed = zoneAt (e.getPosition());
+    pressed = e.mods.isPopupMenu() ? zoneTags : zoneAt (e.getPosition()); // SPEC-8: right click = tag box
+#if defined (HSLINK_TEST_HOOKS)
+    if (CollectionStore::testTagMutant.load() == 4)
+        pressed = zoneAt (e.getPosition()); // teeth: a right click acts as a left click
+#endif
     dragStarted = false;
     dragChecked = false;
 }
@@ -4849,6 +5723,15 @@ void CollectionRow::mouseDrag (const juce::MouseEvent& e)
 void CollectionRow::mouseUp (const juce::MouseEvent& e)
 {
     dragStarted = false;
+    if (pressed == zoneTags)
+    {
+        // The callback may rebuild the list and delete this row: copy first, touch nothing after.
+        const auto it = item;
+        pressed = zoneBody;
+        if (e.mouseWasClicked())
+            if (auto f = onEditTags) f (it);
+        return;
+    }
     if (! e.mouseWasClicked() || zoneAt (e.getPosition()) != pressed)
         return;
     // The callbacks may rebuild the list and delete this row: copy first, touch nothing after.
@@ -4971,6 +5854,7 @@ void CollectionPanel::rebuild()
         r->onSelect = [this] (const CollectionItem& i) { if (auto f = onSelect) f (i); };
         r->onRemove = [this] (const CollectionItem& i) { if (auto f = onRemove) f (i); };
         r->onStar = [this] (const CollectionItem& i, bool on) { if (auto f = onStar) f (i, on); };
+        r->onEditTags = [this] (const CollectionItem& i) { if (auto f = onEditTags) f (i); };
         content.addAndMakeVisible (r);
     }
     layoutRows();
@@ -5069,8 +5953,13 @@ SourceWaveView::~SourceWaveView()
     pool.removeAllJobs (true, 2000);
 }
 
-void SourceWaveView::setSource (const juce::File& f, double lenS, double bpmIn)
+void SourceWaveView::setSource (const juce::File& f, double lenS, double bpmIn, bool fromFileIn)
 {
+    if (fromFileIn != fromFile) // the same clip can be loaded again after a capture: label only
+    {
+        fromFile = fromFileIn;
+        repaint();
+    }
     if (f == file && lenS == lengthS)
     {
         if (bpmIn != bpm) { bpm = bpmIn; repaint(); }
@@ -5139,23 +6028,30 @@ juce::StringArray SourceWaveView::refHintLines (bool standaloneApp, bool compact
 std::atomic<bool> SourceWaveView::testHintAlwaysFits { false };
 std::atomic<bool> SourceWaveView::testHintIgnoresSource { false };
 std::atomic<bool> SourceWaveView::testLabelAlwaysCaptured { false };
+std::atomic<int> HotStepLinkEditor::testGrabMutant { 0 };
 #endif
 
-juce::String SourceWaveView::headerLabelFor (bool isRecording, bool hasSource)
+juce::String SourceWaveView::headerLabelFor (bool isRecording, bool hasSource, bool fromFileIn)
 {
     if (isRecording)
         return "RECORDING";
-    return hasSource ? "CAPTURED" : "";
+    if (! hasSource)
+        return {};
+    return fromFileIn ? "LOADED" : "CAPTURED";
 }
 
 juce::String SourceWaveView::headerLabel() const
 {
     bool hasSource = file != juce::File(); // the rule the CAPTURE button readout uses
+    bool fromFileNow = fromFile;
 #if defined (HSLINK_TEST_HOOKS)
     if (testLabelAlwaysCaptured.load())
-        hasSource = true; // teeth: the old code, CAPTURED whatever the source
+    {
+        hasSource = true;     // teeth: the old code, CAPTURED whatever the source
+        fromFileNow = false;  // and a loaded file read CAPTURED too
+    }
 #endif
-    return headerLabelFor (recording, hasSource);
+    return headerLabelFor (recording, hasSource, fromFileNow);
 }
 
 bool SourceWaveView::refHintFits (const juce::StringArray& lines, juce::Rectangle<int> area)

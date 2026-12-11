@@ -16,8 +16,10 @@
 #include <vector>
 
 static int failures = 0;
+static int checksRun = 0;
 static void check (bool ok, const char* what)
 {
+    ++checksRun;
     std::printf ("%s: %s\n", ok ? "PASS" : "FAIL", what);
     if (! ok)
         ++failures;
@@ -324,6 +326,6 @@ int main (int argc, char** argv)
     m2SpecCase (teethHyst0, teethNoOrigin);
     hystGuardCase (teethHyst0);
 
-    std::printf ("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
+    std::printf ("%s (%d checks run, %d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", checksRun, failures);
     return failures == 0 ? 0 : 1;
 }

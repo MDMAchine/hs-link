@@ -6,9 +6,9 @@ Development through v0.4.0 happened inside the MDMAchine_VST monorepo. The plugi
 
 ---
 
-## Unreleased
+## v0.5.25 -- 2026-12-11
 
-Not in the 0.5.24 binaries.
+Changes since v0.5.24:
 
 - SETTINGS: Show / Hide button beside the DAW key field. Display only: it does not save or change the key, and the key is masked again whenever the panel opens or closes and when the take editor opens. Masking when the host hides the plugin window is unverified until checked in a real host. The button is 24 px high like Close.
 - SETTINGS and SETUP: the server URL, DAW key, Caption and Lyrics fields draw their first text in the theme colour (243,245,250), no longer in plain white.

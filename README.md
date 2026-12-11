@@ -10,9 +10,16 @@
 
 A VST3 plugin and Standalone application that connects a DAW (or desktop session) to a running local [HOT-Step](https://github.com/scragnog/HOT-Step-CPP) server. You type a caption, pick a mode, and the plugin sends a generation request over HTTP. Audio generation happens entirely in HOT-Step; the plugin handles host sync, capture, take playback, and drag-out.
 
-**Status: v0.5.24 beta, pre-release.** Rounds R1 through R6 pass the console test suite. Ableton Live was tested by hand on 2026-10-07. Reaper and Bitwig have not been tested by hand; see [Unverified sections](#unverified) below. An unsigned Windows zip (VST3, CLAP, Standalone) is available; see [Install](#install). This release (0.5.24) also has a Mac zip (universal, unvalidated beta: no Mac validation run is recorded); see [Install](#install). Mac users can also build from source with `tools/build_mac.sh`. The Windows build is unsigned; the Mac build is ad-hoc signed, not notarized. Known issues for this beta are listed in `KNOWN_ISSUES.md` in the download zip; see also [Known issues](#known-issues) below.
+**Status: v0.5.25 beta, pre-release.** Rounds R1 through R6 pass the console test suite. Ableton Live was tested by hand on 2026-10-07. Reaper and Bitwig have not been tested by hand; see [Unverified sections](#unverified) below. An unsigned Windows zip (VST3, CLAP, Standalone) is available; see [Install](#install). This release (0.5.25) also has a Mac zip (universal; auval, pluginval and clap-validator pass on the 0.5.25 build, see `docs/test_logs/2026-12-11_link_0525_cut.md`; not yet tested inside a DAW on a Mac); see [Install](#install). Mac users can also build from source with `tools/build_mac.sh`. The Windows build is unsigned; the Mac build is ad-hoc signed, not notarized. Known issues for this beta are listed in `KNOWN_ISSUES.md` in the download zip; see also [Known issues](#known-issues) below.
 
-**What is new in 0.5.24:**
+**What is new in 0.5.25:**
+- SETTINGS: a Show / Hide button beside the DAW key field. It changes the display only (the key is masked again whenever SETTINGS opens or closes and when the take editor opens).
+- Missing HeartMuLa model weights now give a plain message ("HeartMuLa is not installed on the server (model weights missing)...") followed by "Server said:" and the server's own text on one line. The match strings are inferred; the server's real text for this case has not been captured.
+- Other server errors are put on one line and cut to 120 characters on the job line; hover the job line to read up to 4000 characters.
+- The server URL, DAW key, Caption and Lyrics fields draw their first text in the theme colour instead of white.
+- Full list: CHANGELOG.md, v0.5.25.
+
+**What was new in 0.5.24:**
 - Take editor redesign (v5b layout): hero waveform with a seconds ruler, GRID EDIT panel beside the waveform, four framed cards (TIMING & GRID, WARP & QUANTIZE, FADES & LEVEL, REGION & SPLICE), and a footer row with Send to takes.
 - GRID EDIT panel: BPM LCD with CONF bar and AUTO / RAW / LOW indicators, AUTO-WARP, Set 1, nudge earlier / later, /2 and x2, plus +PIN and -PIN for locking drift sections.
 - CONF bar shows a confidence percentage for measured grids.
@@ -27,6 +34,8 @@ A VST3 plugin and Standalone application that connects a DAW (or desktop session
 
 ## Screenshots (0.5.24)
 
+Taken on 0.5.24. 0.5.25 adds a Show / Hide button beside the DAW key field in SETTINGS; there are no 0.5.25 screenshots yet.
+
 Take editor with a loop selected, the GRID EDIT panel and the edit cards:
 
 ![LINK 0.5.24 take editor](docs/images/LINK_0.5.24_take_editor.png)
@@ -37,7 +46,7 @@ Generate view with the Settings panel open (server URL, DAW key, mode, backend):
 
 ## Beta install
 
-HOT-STEP LINK 0.5.24 beta is a VST3/CLAP plugin and Standalone app that sends generation requests to a running local HOT-Step server and brings the takes back into your DAW. It makes no audio by itself: HOT-Step must be running and reachable (default `http://127.0.0.1:3001`).
+HOT-STEP LINK 0.5.25 beta is a VST3/CLAP plugin and Standalone app that sends generation requests to a running local HOT-Step server and brings the takes back into your DAW. It makes no audio by itself: HOT-Step must be running and reachable (default `http://127.0.0.1:3001`).
 
 1. Install the Microsoft Visual C++ 2015-2022 x64 runtime if you do not have it: https://aka.ms/vs/17/release/vc_redist.x64.exe
 2. Copy the `HOT-STEP LINK.vst3` folder to `C:\Program Files\Common Files\VST3\`.
@@ -45,7 +54,7 @@ HOT-STEP LINK 0.5.24 beta is a VST3/CLAP plugin and Standalone app that sends ge
 4. Optional: run `HOT-STEP LINK.exe` (Standalone) from anywhere.
 5. Rescan plugins in your host.
 
-The build is unsigned, so Windows SmartScreen may warn on first run. Known issues for this beta are in `KNOWN_ISSUES.md` in the download zip; the user guide is `Manual/HOT-STEP_LINK_User_Manual_v0.5.24.md` in the zip (`docs/MANUAL.md` in the repo).
+The build is unsigned, so Windows SmartScreen may warn on first run. Known issues for this beta are in `KNOWN_ISSUES.md` in the download zip; the user guide is `Manual/HOT-STEP_LINK_User_Manual_v0.5.25.md` in the zip (`docs/MANUAL.md` in the repo).
 
 Reporting bugs: send your host name and version, the HOT-Step backend you used, the steps to reproduce, and the text of any error or status line. Screenshots help. For crashes, include the crash dump or host log if one was written.
 
@@ -114,7 +123,7 @@ The test binary covers host sync, capture ring, DawWorker offline detection, aud
 
 Windows x64 and macOS (universal Apple Silicon and Intel, macOS 11 or newer). Install by hand from the zip for your platform.
 
-**Mac:** 0.5.24 has a Mac zip, `MDMAchine_HOT-STEP_LINK_<version>_beta_mac.zip` (AU, VST3, CLAP, Standalone; ad-hoc signed but not notarized, unvalidated beta). See `docs/mac/QUICKSTART_MAC.md` for where the bundles go and how to clear the quarantine flag. You can also build it from source with `tools/build_mac.sh` (output staged in `dist/`).
+**Mac:** 0.5.25 has a Mac zip, `MDMAchine_HOT-STEP_LINK_<version>_beta_mac.zip` (AU, VST3, CLAP, Standalone; ad-hoc signed but not notarized; auval, pluginval and clap-validator pass, not yet tested inside a DAW on a Mac). See `docs/mac/QUICKSTART_MAC.md` for where the bundles go and how to clear the quarantine flag. You can also build it from source with `tools/build_mac.sh` (output staged in `dist/`).
 
 Download: the [Releases page](https://github.com/MDMAchine/hs-link/releases) of the public repo (`MDMAchine_HOT-STEP_LINK_<version>_beta_win.zip`; sha256 in the release notes)
 
@@ -184,7 +193,7 @@ Reference audio is read by the ACE-Step backend only. The other backends ignore 
 
 1. Put HOT-STEP LINK on the track you want to reference and set a host loop over the part.
 2. Press ARM, then play the host. The capture stops at the loop end or when the transport stops (STOP + KEEP ends it early). In the Standalone, click Drop WAV... instead.
-3. The SOURCE waveform shows the clip and the header reads CAPTURED.
+3. The SOURCE waveform shows the clip and the header reads CAPTURED (LOADED for a WAV you dropped or picked).
 4. Open SETTINGS and set Backend to ACE-Step.
 5. In the Mode / strength row pick `repaint` (redo the looped part of the clip) or `lego` (add a part over the clip). `repaint` needs a non-turbo model on the server, `lego` the base model.
 6. Type a strength from 0.0 to 1.0 in the box beside the mode (default 1.00).
@@ -197,9 +206,13 @@ RE-ANALYZE CAPTURE is not a step in this: it only fills KEY, TEMPO EST. and the 
 
 ## Network and security
 
-HOT-Step v1.5.2 and later bind to `127.0.0.1` (loopback) by default and reject requests from foreign web origins. Older HOT-Step versions listened on all interfaces with permissive CORS; if you run an older version, update to v1.5.2 or newer. On a typical setup the plugin and server are on the same machine, so only loopback traffic is involved.
+HOT-Step 1.5.2 and later is local-only out of the box. The server listens only on this computer (`127.0.0.1`), accepts browser requests only from its own local pages, and refuses requests whose `Host` name it does not recognise (protection against DNS rebinding). With no key set, the DAW API that this plugin uses answers only callers on the same computer, and no key is needed. For the usual setup, plugin and HOT-Step on one machine, there is nothing to configure.
 
-If you run HOT-Step on a different machine on your LAN, set a shared secret in HOT-Step's `config.yaml` (`HOTSTEP_DAW_KEY`) and enter the same value in the plugin's Key field. The plugin sends the key as `X-DAW-Key` on every request. Requests arriving from a non-loopback address without the correct key are rejected.
+If you set a key (`HOTSTEP_DAW_KEY`) on HOT-Step 1.5.2 or later, every caller must send it, the same computer included. Enter the same value in the plugin's SETTINGS, DAW key field; the plugin sends it as the `X-DAW-Key` header on every request.
+
+To use the plugin from another machine: on the HOT-Step machine set `SERVER_HOST=0.0.0.0` and `HOTSTEP_DAW_KEY=<your key>` in HOT-Step's environment settings (its `.env` file, not `config.yaml`), restart HOT-Step, then in the plugin enter the HOT-Step machine's IP address as the server URL, for example `http://<hotstep-machine-ip>:3001`, and the same key in the SETTINGS DAW key field. To use a machine name instead of the IP address, also add `ALLOWED_HOSTS=<that-name>` to HOT-Step's `.env` (several names: comma-separated); otherwise HOT-Step refuses the request with "Host not allowed". While the URL points at another machine and no key is entered, the plugin outlines the URL field in amber as a warning. Traffic between the plugin and HOT-Step is plain http and is not encrypted, so use this only on a network you trust.
+
+Older HOT-Step versions (before 1.5.2) listen on all network interfaces, so set a key.
 
 The key is stored per user in your application data folder (`HOT-Step/LINK.settings`), not in the project or preset file. This means the key does not travel with the session when you share or back up project files.
 

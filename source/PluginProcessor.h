@@ -4,12 +4,15 @@
 #pragma once
 
 #include "WarpMarkers.h"
+#include "SliceMarkers.h"
+#include "RollingTail.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "CollectionStore.h"
 #include "ExclusiveFile.h"
 #include "TakeStretch.h"
 #include "ClapStateVerdict.h"
+#include "PromptHistory.h"
 #include <atomic>
 #include <deque>
 #include <chrono>
@@ -21,6 +24,16 @@
 #include <functional>
 
 #define HSLINK_VERSION "v" JucePlugin_VersionString  // from CMake project() VERSION, the only version source
+
+// Teeth switches that default to the shipped behaviour (shutdownGuard, signalWorkerEarly,
+// captureByForm, cancelBeforePublish, recordBeforeCopy). They exist only in a test build
+// (HSLINK_TEST_HOOKS); in the plugin the switch is not compiled in, this reads true, and
+// the old-behaviour branch it selects is not compiled either.
+#if defined (HSLINK_TEST_HOOKS)
+ #define HSLINK_SEAM(flag) ((flag).load())
+#else
+ #define HSLINK_SEAM(flag) true
+#endif
 
 // Host sync snapshot. Written by the audio thread, read lock-free by the UI.
 struct HostSyncState
@@ -34,6 +47,8 @@ struct HostSyncState
     std::atomic<double> loopStartPpq { 0.0 };
     std::atomic<double> loopEndPpq { 0.0 };
     std::atomic<bool>   hostSyncActive { false };
+    // True while the host hands over loop points this block (getLoopPoints has a value).
+    std::atomic<bool>   loopKnown { false };
     std::atomic<unsigned int> updateCounter { 0 };
     // True only while the host really gives a tempo with its position. A host that
     // gives a position without one leaves bpm at its last value (120 at start), which
@@ -88,6 +103,10 @@ private:
     void run() override;
     void drain();
     bool writeWav();
+public:
+    // Resamples take (one vector per channel, at rate) to 48 kHz and writes a 32-bit float WAV. Any thread.
+    static bool writeResampled (std::vector<std::vector<float>>& take, int channels, double rate, const juce::File& outFile);
+private:
 
     double rate = 48000.0;
     int channels = 2;
@@ -132,6 +151,13 @@ struct DawStatus
     // Display only: the backend setting is never changed from this list.
     bool backendsKnown = false;
     juce::StringArray backendIds;
+    // Card 65840a44 round 1: the status capabilities block (the active backend's manifest).
+    // capsKnown false = no block (older engine): the grey-out uses the LINK hand table.
+    // capsCovered = ignored-field bits the block speaks for; capsIgnored = those it drops.
+    bool capsKnown = false;
+    juce::String capsBackend;   // capabilities.backend, trimmed and lower-cased
+    juce::uint32 capsCovered = 0;
+    juce::uint32 capsIgnored = 0;
 
     // Pure: the status pill text for an online server. etaBackend is eta.backend from
     // the status reply, engineModel is loaded_model (the ACE model name only).
@@ -157,6 +183,7 @@ struct DawJobRequest
 {
     juce::String mode { "text2music" };
     juce::String caption, lyrics;
+    juce::String negative;         // "avoid this"; empty = omit (engine field `negative`)
     juce::String expectedBackend;  // empty = Auto (whatever the server has active)
     int aceModel = 0;              // 0 Auto (omit), 1 Turbo, 2 Base; ACE only
     double durationS = 0.0;        // 0 = omit
@@ -191,9 +218,75 @@ struct DawJobRequest
     {
         ignDuration = 1u << 0, ignBpm = 1u << 1, ignKey = 1u << 2, ignTimesig = 1u << 3,
         ignSteps = 1u << 4, ignGuidance = 1u << 5, ignSeed = 1u << 6, ignVariation = 1u << 7,
-        ignLyrics = 1u << 8
+        ignLyrics = 1u << 8, ignNegative = 1u << 9,
+        ignBars = 1u << 10 // derived: set whenever BPM or Duration is ignored
     };
     static juce::uint32 ignoredFieldsForBackend (const juce::String& backendId);
+    // Round 1 (manager ruling a): fields the engine's capabilities block says it drops.
+    // Sets covered to the bits the block speaks for; returns the dropped ones. Pure.
+    static juce::uint32 ignoredFieldsFromCapabilities (const juce::var& caps, juce::uint32& covered);
+    // Bits covered by the status block for this backend come from it, the rest from the
+    // hand table (fallback). fromCaps receives the bits whose state came from the block.
+    static juce::uint32 resolveIgnoredFields (const juce::String& backendId, const DawStatus& st, juce::uint32& fromCaps);
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testIgnoreCapabilities = false; // teeth: pre-round-1 behaviour (hand table only)
+    #else
+    static constexpr bool testIgnoreCapabilities = false; // release: teeth branch folds away
+    #endif
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testCapsIgnoreUp = false;       // teeth: 99d7c92 behaviour (up:false block still trusted)
+    #else
+    static constexpr bool testCapsIgnoreUp = false; // release: teeth branch folds away
+    #endif
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testNoNegative = false;         // teeth: pre-round-3 (no negative field, no caps flag)
+    #else
+    static constexpr bool testNoNegative = false; // release: teeth branch folds away
+    #endif
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testCapsUpRequired = false;     // teeth: block without `up` read as down
+    #else
+    static constexpr bool testCapsUpRequired = false; // release: teeth branch folds away
+    #endif
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testSendGreyedNegative = false; // teeth: c175663 behaviour (Avoid sent while greyed)
+    #else
+    static constexpr bool testSendGreyedNegative = false; // release: teeth branch folds away
+    #endif
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testNoBars = false;             // teeth: ff55160 behaviour (no Bars: not derived, carried or greyed)
+    #else
+    static constexpr bool testNoBars = false; // release: teeth branch folds away
+    #endif
+    // Bars: a bar count turns into duration_s client-side. Beats are quarter notes, so a bar
+    // is num * 4 / den quarters (3/4 = 3, 6/8 = 3); kBeatsPerBar (4/4) when no time signature.
+    // 0 bars or no BPM = 0 (use the Duration field); otherwise clamped to the Duration range. Pure.
+    static constexpr int kBeatsPerBar = 4, kMaxBars = 256;
+    static constexpr double kMinDurationS = 5.0, kMaxDurationS = 240.0; // Duration parameter range
+    static double barsToDurationS (int bars, double bpm, double beatsPerBar = (double) kBeatsPerBar);
+    static double beatsPerBarForTimesig (const juce::String& timesig); // "3/4" -> 3; bad/empty -> 4
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testBarsNoClampNoMeter = false; // teeth: 67ee73f behaviour (4/4 always, no clamp)
+    #else
+    static constexpr bool testBarsNoClampNoMeter = false; // release: teeth branch folds away
+    #endif
+    // Tooltip for a greyed Bars control; empty when Bars is honoured. Pure.
+    static juce::String barsIgnoredTip (juce::uint32 ignoredMask);
+    // Audit gap 5, Bars "match host loop": the loop length in whole bars, the reverse of
+    // barsToDurationS. Loop points are in quarter notes, so a bar is num * 4 / den of them
+    // (bad meter = 4/4). Rounded to the nearest bar and clamped to 1..kMaxBars. Returns 0
+    // (button disabled) when there is no usable loop: hasLoop false, or end <= start. Pure.
+    static int barsForHostLoop (bool hasLoop, double startPpq, double endPpq, int num, int den);
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testMatchLoopStub = false; // teeth: the unfixed stub that always returns 0
+    #else
+    static constexpr bool testMatchLoopStub = false;
+    #endif
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testSettingsNoNegative = false; // teeth: c175663 behaviour (A/B and presets drop Avoid)
+    #else
+    static constexpr bool testSettingsNoNegative = false; // release: teeth branch folds away
+    #endif
     // Pure: "MiniMax-M3 ignores Duration" for the fields set in the mask; empty when none.
     static juce::String ignoredFieldsNote (juce::uint32 mask, const juce::String& backendId);
     // Pure: note for the fields of this request the backend ignores (Auto/unset fields are
@@ -216,6 +309,11 @@ struct DawJob
     State state = State::pending;
     double progress = 0.0;
     double etaS = -1.0;
+    // SPEC-6: progress was reported by the server at least once (else no percent is
+    // shown), and when / at what value it was first seen (elapsed-time ETA base).
+    bool progressKnown = false;
+    juce::int64 progStartMs = 0;
+    double progStartVal = 0.0;
     int takeCount = 0;
     int takesReady = 0;            // reported ready by the server
     juce::Array<juce::File> takeFiles; // downloaded, index = take number
@@ -290,6 +388,9 @@ struct DawJob
     static void resolveTakeSeeds (juce::Array<juce::int64>& takeSeeds);
     // Pure: status suffix for ETA or phase ("  Loading model...", "  ETA 42 s", or empty).
     static juce::String etaText (const DawJob& j);
+    // Pure (SPEC-6): "  N%" when progress is known, then the server ETA, else an
+    // elapsed-time ETA once progress is over 10%; nothing rather than a guess.
+    static juce::String etaText (const DawJob& j, juce::int64 nowMs);
     static State parseState (const juce::String& s, bool& ok);
     // Pure: the take total a job shows. The server's take_count wins only when it is
     // lower than what was asked (a backend that made fewer); a server default above the
@@ -417,11 +518,15 @@ public:
     // take name is a capture name whatever its caption.
     static juce::String captureFileName (int serial);
     static bool isCaptureName (const juce::String& fileName);
+#if defined (HSLINK_TEST_HOOKS)
     // Test hook (teeth): false = the old test, any name that starts with "source_".
     static std::atomic<bool> captureByForm;
+#endif
     // Test hook (teeth): false = the old temp name job<id>_<serverId>_take<n>.wav and
     // the id-less lasting name StableTakes::makeName.
+#if defined (HSLINK_TEST_HOOKS)
     static std::atomic<bool> takeIdInName;
+#endif
     ~DawWorker() override { stop(); }
 
     void start() { if (! isThreadRunning()) startThread(); }
@@ -577,9 +682,11 @@ public:
 #if defined (HSLINK_TEST_HOOKS)
     static std::atomic<BeforeBackendCallFn> testBeforeBackendCall;
 #endif
+#if defined (HSLINK_TEST_HOOKS)
     // Test hook (teeth): false = legacy, a cancel that lands before the request is
     // published is not seen and the request goes out.
     std::atomic<bool> cancelBeforePublish { true };
+#endif
     // Test hook, null in the plugin: runs on the worker thread in processJobs for each
     // picked job, after the locked step that picks it (submitting and the switch mark are
     // set, the lock is released) and before stepJob, so before ensureBackend. Lock not held.
@@ -611,6 +718,7 @@ public:
     bool getJob (int localId, DawJob& out) const;
 #if defined (HSLINK_TEST_HOOKS)
     // Test hook: put a job as it is (e.g. done, with takeSeeds) into the list; returns its local id.
+    void setStatusForTest (const DawStatus& s) { std::lock_guard<std::mutex> g (lock); status = s; }
     int addJobForTest (DawJob j) { std::lock_guard<std::mutex> g (lock); j.localId = nextLocalId++; jobs.push_back (j); return j.localId; }
 #endif
     void setTakesFolder (const juce::File& f);
@@ -944,6 +1052,27 @@ public:
     // Loop on: the region repeats. Off: it plays to its end once. Takes effect at the
     // next pass through the end of the region.
     void setLoop (bool on) { loopOn.store (on, std::memory_order_relaxed); }
+    // SPEC-7 A/B, message thread: on = the untouched take (no warp) replaces the playing
+    // edit at the same musical spot (the dst play position mapped to its src frame
+    // through the warp markers), level-matched to the edit (levelMatchGain over the
+    // region); off = the edit comes back the same way (src -> dst). A live swap with the
+    // warp crossfade; nothing playing = only the flag. play() turns it off. While on,
+    // setWarp() keeps the markers and the edit is rendered again at the switch back.
+    void setCompareOriginal (bool on);
+    bool isComparingOriginal() const { return compareOn.load (std::memory_order_acquire); }
+    // Pure: the src frame of the untouched take heard at dst frame f of the edit.
+    static juce::int64 compareSrcFrame (const std::vector<WarpMarkers::Marker>& m, juce::int64 f)
+    {
+        return (juce::int64) WarpMarkers::mapFrame (m, (std::int64_t) f, false);
+    }
+    // Pure: the gain that brings orig[os, oe) to the RMS of edit[es, ee) (all channels),
+    // limited to +-kMatchMaxDb; 1 when either side is silent or empty.
+    static float levelMatchGain (const juce::AudioBuffer<float>& edit, int es, int ee,
+                                 const juce::AudioBuffer<float>& orig, int os, int oe);
+    static constexpr double kMatchMaxDb = 24.0;
+#if defined (HSLINK_TEST_HOOKS)
+    static inline std::atomic<int> compareMutantForTest { 0 }; // teeth: 1 = no playhead map, 2 = no level match, 3 = inverted match
+#endif
     // Metronome, any thread: a click on every grid beat of the take while a clip plays
     // (beats at downbeatSec + k * 60 / bpm, seconds of the take). Audition only: no
     // render to file ever sees it. The click is added after the take gain and fades,
@@ -1040,10 +1169,18 @@ private:
         int fade = 1;
         juce::uint32 serial = 0;
         bool liveSwap = false; // a warp edit: replaces the playing clip in place (crossfade)
+        // SPEC-7: a live swap maps the read position through posMap (decoded frames;
+        // empty = keep it), src -> dst when posToDst. matchGain multiplies the take gain.
+        std::vector<WarpMarkers::Marker> posMap;
+        bool posToDst = false;
+        float matchGain = 1.0f;
     };
     // liveSwap: only while expectSerial is still the active clip; the loading state is left alone.
     void publish (const Audio& a, juce::int64 start, juce::int64 end, juce::int64 length, double atRate, int gen,
-                  bool liveSwap = false, juce::uint32 expectSerial = 0);
+                  bool liveSwap = false, juce::uint32 expectSerial = 0,
+                  std::vector<WarpMarkers::Marker> posMap = {}, bool posToDst = false, float matchGain = 1.0f);
+    // The warp markers scaled to frames of a decoded take of n frames (as warped()).
+    static std::vector<WarpMarkers::Marker> scaledWarp (std::vector<WarpMarkers::Marker> m, juce::int64 length, juce::int64 n);
     // Pool job: the piecewise stretch of a (the take at the host rate) by warp (frames of the file).
     static Audio warped (const Audio& a, juce::int64 length, const std::vector<WarpMarkers::Marker>& warp, double r,
                          const std::function<bool()>& abort);
@@ -1102,6 +1239,8 @@ private:
     juce::File cacheFile;       // ownLock
     double cacheRate = 0.0;     // ownLock
     std::vector<WarpMarkers::Marker> warpMap; // ownLock, frames of the file; empty = unwarped
+    std::atomic<bool> compareOn { false };    // SPEC-7: the untouched take plays (ownLock to change)
+    Audio compareEdit;                        // ownLock: the edit clip swapped out, null = render again
     juce::int64 playStart = 0, playEnd = 0, playLength = 0; // ownLock: the last play()
     juce::AudioFormatManager formats; // the pool thread only, after construction
     juce::ThreadPool pool { 1 };      // declared last, stopped first
@@ -1188,6 +1327,7 @@ namespace TakeGrid
     //   not measured: no text.            measuring: "bpm ..." (pending)
     //   level high:   "128.00 bpm  3 ms" green      level medium: the same, amber
     //   an octave of the asked tempo (Result::hintOctave): "140.02 bpm  x2  4 ms", "/2"
+    //   a gated downbeat the drag pads onto a bar line adds "  db +500 ms" (TempoResolve::pickupPadFrames)
     //   level low with a drift above TempoMeasure::kWanderMs: "wanders 85 ms" red
     //   level low or none otherwise: "tempo ?" red. A number is shown only for a
     //   result that is valid (medium or high).
@@ -1218,6 +1358,15 @@ namespace TakeGrid
         std::vector<Cell> shown() const;
         const Cell* find (const juce::String& key) const;
     };
+    // SPEC-2: sort and filter for the TAKES list. Pure. Takes the shown cells and returns
+    // them reordered (stable: ties keep list order) and, with starredOnly, only starred.
+    // newest: higher take number first; starredFirst: starred before unstarred;
+    // tempo: the resolved grid tempo, fastest first, takes with no tempo last.
+    // Cells keep their key, so the list reuses its cells and selection after a re-sort.
+    enum class SortMode { newest = 0, starredFirst = 1, tempo = 2 };
+    std::vector<Cell> arrange (std::vector<Cell> shownCells, SortMode mode, bool starredOnly);
+    // Test only (teeth SORT_STUB): true = arrange returns its input untouched.
+    inline bool testArrangeStub = false;
     // Test only. true = the old per-take existsAsFile filter in build (and the old
     // stats in the editor's paint and Export enable), through EditorFs so it is counted.
 #if defined (HSLINK_TEST_HOOKS)
@@ -1384,6 +1533,11 @@ public:
     // the result is stored (pool thread). May throw.
     using MeasureStepHook = void (*) (int step);
     static std::atomic<MeasureStepHook> measureStepHook;
+#if defined (HSLINK_TEST_HOOKS)
+    // Tests only: stores r as the take's measurement (the take's tempo and resolved tempo are
+    // set as the measurer would), to force an estimate the detector would not give on demand.
+    void storeTakeTempoForTest (const juce::File& tempFile, const TempoMeasure::Result& r) { storeTakeTempo (tempFile, true, r); }
+#endif
     // Queues the measurement of the listed take with this temp file on the measure pool
     // and marks it measuring. Any thread but the audio thread; returns at once. The
     // result lands in the take entry (tempoState, tempo), which the editor reads at its
@@ -1419,6 +1573,9 @@ public:
     bool setTakeGrid (const juce::File& tempFile, const TakeEdit::GridEdit& grid);
     // C1: the warp the take editor left on the take (markers empty = automatic). false = not listed.
     bool setTakeWarp (const juce::File& tempFile, const std::vector<WarpMarkers::Marker>& markers, bool edited, double tagBpm);
+    // Slicing: the slice markers the take editor left on the take, as SliceMarkers::encode
+    // text (empty = none). Text that does not decode is refused (false); false = not listed.
+    bool setTakeSlices (const juce::File& tempFile, const std::string& text);
     // What a finished edit job did. ticket is the number requestTakeEdit gave for that
     // job. serial counts the finished jobs (0 = none yet). gridSkipped: snap to grid was
     // asked for but the take has no valid measured tempo, so the points were used as
@@ -1430,6 +1587,13 @@ public:
         bool ok = false, gridSkipped = false;
         juce::String sourceName, newName; // newName is empty when nothing was listed
         TakeEdit::EditResult result;
+        // Slice export only (requestSliceExport; zero for a crop or loop edit). sliceCount:
+        // slices the export set out to make. sliceWritten: WAV files written. sliceListed: of
+        // those, listed as new takes (0 for a WAV-only export). sliceOverCap: more than
+        // SliceMarkers::kExportCap slices. sliceFiles: the file names written, in order.
+        int sliceCount = 0, sliceWritten = 0, sliceListed = 0;
+        bool sliceOverCap = false, sliceAsTakes = true;
+        juce::StringArray sliceFiles;
     };
     // The report of the job that finished last, whatever its ticket.
     TakeEditReport getLastTakeEditReport() const;
@@ -1501,6 +1665,28 @@ public:
     // throws. Shares the gate of the tempo job (MeasureGate).
     juce::uint64 requestTakeEdit (const juce::File& tempFile, const TakeEdit::EditData& edit, const TakeEdit::EditOptions& options,
                                   juce::String* whyNot = nullptr);
+    // Slicing, export. What exporting the slices of the listed take with this temp file would
+    // make: count slices (its stored markers cut to its crop, see SliceMarkers::boundsForExport),
+    // overCap when that is more than SliceMarkers::kExportCap (the editor asks before it goes
+    // on). count 0 comes with why. Reads the WAV header only. Not for the audio thread.
+    struct SlicePlan
+    {
+        int count = 0;
+        bool overCap = false;
+        juce::String why;
+    };
+    SlicePlan planSliceExport (const juce::File& tempFile) const;
+    // Queues the slice export of the listed take on the stretch pool thread (one heavy take job
+    // at a time) and returns its ticket, 0 when not queued (whyNot says why). One render per
+    // slice (TakeEdit crop render): crop = the slice, the take's own gain and reverse, a fixed
+    // SliceMarkers::kExportFadeMs fade at both ends, no grid or zero crossing snap, no warp.
+    // The files go next to where a derived take goes (derivedTakeFile) as <name>_sNN.wav, a
+    // taken name gets -2, -3 (never overwritten). asTakes true: each file is also listed as a
+    // NEW take, not measured and with no tempo tag, no edit, warp or slice markers of its own
+    // (those were positions in the source file). false: the WAV files only. Over the cap it is
+    // not refused: the editor asks first (planSliceExport) and sliceOverCap is in the report.
+    // The report (getTakeEditReport, getTakeEditState, waitTakeEditIdle) is the one of an edit.
+    juce::uint64 requestSliceExport (const juce::File& tempFile, bool asTakes, juce::String* whyNot = nullptr);
     // Tests: waits until no edit (and no stretch: the same pool) is waiting or running.
     bool waitTakeEditIdle (int timeoutMs = 60000);
     // Tests: waits until no measurement is waiting or running.
@@ -1563,15 +1749,19 @@ public:
 #if defined (HSLINK_TEST_HOOKS)
     static std::atomic<bool> testNoDerivedEstimate;
     static std::atomic<bool> testNoCarryTempo; // F4b teeth: derived takes remeasure as before
+    static std::atomic<int> testSliceCarryMutant; // row B teeth for the slice marker carry into a derived take: 10 = no range filter, 11 = no sort, 12 = no minimum gap (SliceMarkers::carried); the processor-side ones (7, 8, 9, 13) ride on testCarryGridMutant
+    static std::atomic<int> testCarryGridMutant; // card 96f2fb35 teeth: 1 = a crop leaves the resolved downbeat and the onsets as in the source (the code before); 2 = cut / splice and Reverse use the map of a plain crop (the code before); 3 = a cut / splice counts its crossfade zone as part of the left part, so a downbeat inside the zone keeps its source phase
 #endif
     // Teeth only: a stretch take whose name gives its target tempo is still marked est.
 #if defined (HSLINK_TEST_HOOKS)
     static std::atomic<bool> testStretchEst;
     static std::atomic<int> testDtorLastingProbes;
 #endif
+#if defined (HSLINK_TEST_HOOKS)
     // false (teeth only) = the worker is told to end only after the wait for the
     // collection pool, as before.
     static std::atomic<bool> signalWorkerEarly;
+#endif
     // false (teeth only) = the saver may attempt a take that registerTake is still
     // publishing (TakeEntry::handingOver is ignored): the attempt finds no file,
     // fails, and the take shows as not saved until a timed retry.
@@ -1597,7 +1787,9 @@ public:
 #endif
     // false = the order before this rule (teeth only): the metadata, with the length
     // read from the .part file, is filled first and the entry is recorded after it.
+#if defined (HSLINK_TEST_HOOKS)
     static std::atomic<bool> recordBeforeMetadata;
+#endif
     // true = registerTake returns right after the entry is recorded, the marker synced
     // and the file published, without waking the saver thread (as if the process died
     // there). A timed retry pass of the saver can still copy the take.
@@ -1607,6 +1799,14 @@ public:
     // teeth TS_NO_WRITE: writeTakesState writes no Takes child (the state before C1).
 #if defined (HSLINK_TEST_HOOKS)
     static std::atomic<bool> testNoTakesWrite;
+    // teeth SL_STATE_NO_WRITE: writeTakesState leaves the slc key out.
+    static std::atomic<bool> testNoSlicesWrite;
+    static std::atomic<bool> testSlicesLoadUnchecked; // teeth SL_LOAD_NO_DECODE: a saved slice text is kept without decoding
+    // teeth for the slice export (requestSliceExport), 0 in the plugin. 1: the take's gain and
+    // reverse are not passed on. 2: no 2 ms fade. 3: the new takes keep the source tempo
+    // measurement. 4: a WAV-only export lists the takes too. 5: nothing is listed. 6: a name
+    // already on disk is reused (the render then refuses it).
+    static std::atomic<int> testSliceMutant;
 #endif
     // teeth TS_TRUST_EXT: readTakesState trusts the saved ext flag for a file outside the takes root.
 #if defined (HSLINK_TEST_HOOKS)
@@ -1616,10 +1816,12 @@ public:
 #if defined (HSLINK_TEST_HOOKS)
     static std::atomic<bool> testSkipExternalTakes;
 #endif
+#if defined (HSLINK_TEST_HOOKS)
     // false = the old order (teeth only): publish, copy, and only then add the entry.
     // With testStopAfterRecord also set, the old order returns after the publish and
     // before the copy and the entry (as if the process died while the copy ran).
     static std::atomic<bool> recordBeforeCopy;
+#endif
     // Any thread except audio. Oldest first. A copy of the list only: no disk IO.
     std::vector<TakeEntry> getTakes();
     // One copy pass over the takes with no lasting copy; returns how many of them
@@ -1653,13 +1855,17 @@ public:
     // saved. Returns takes adopted.
     int adoptDeadFolders();
     static std::atomic<int> adoptedTakes;   // test hook: takes pushed by adoptDeadFolders
+#if defined (HSLINK_TEST_HOOKS)
     static std::atomic<bool> adoptEnabled;  // false = teeth: no adoption, the old rescue only
     static std::atomic<bool> keepGuard;     // false = teeth (NO_KEEP_GUARD): W1 and W2 keep logic off
+#endif
     // Test hooks for the marker and for closing. Defaults are the shipped behaviour.
+#if defined (HSLINK_TEST_HOOKS)
     // false = as before the shutdown guard: the closing flag is set after the worker
     // stopped, a retry pass never stops early, registerTake copies while closing, and
     // the destructor runs a copy pass on its own thread.
     static std::atomic<bool> shutdownGuard;
+#endif
     // Every lasting-copy attempt waits this long first (a stand-in for a share that
     // does not answer).
 #if defined (HSLINK_TEST_HOOKS)
@@ -1803,7 +2009,7 @@ public:
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}
-    const juce::String getProgramName (int) override { return {}; }
+    const juce::String getProgramName (int index) override { return index == 0 ? juce::String (JucePlugin_Name) : juce::String(); }
     void changeProgramName (int, const juce::String&) override {}
 
     void getStateInformation (juce::MemoryBlock& destData) override;
@@ -1832,7 +2038,14 @@ public:
     // False when the key could not be stored in the settings file (it is still used for
     // this session). saveTried (optional) is set true only when the settings file save
     // was actually called; it stays false for an unchanged key (nothing saved, returns true).
-    bool setDawKey (const juce::String& key, bool* saveTried = nullptr);
+    // deferSave: the key is used at once but the settings file save waits for flushDawKey()
+    // (the editor's key field debounces typing this way: one save after typing pauses).
+    bool setDawKey (const juce::String& key, bool* saveTried = nullptr, bool deferSave = false);
+    // Saves a key left pending by setDawKey(..., deferSave = true); one attempt only (a
+    // failed save is not retried until the key changes again). No pending key = no save,
+    // returns true with saveTried false. Message thread.
+    bool flushDawKey (bool* saveTried = nullptr);
+    bool dawKeySavePending() const { return dawKeyPending; }
     static juce::File keyStoreFile();
     static juce::String loadStoredKey();
     // Read, set the key, write back: every other value is kept. An existing file that
@@ -1852,6 +2065,13 @@ public:
     // Returns true when the flag is set in the file after the call. Same cross-process lock
     // as saveStoredKey: no lock within kSettingsLockTimeoutMs = no write, false. Message thread.
     static bool saveRefHintSeen();
+    // Card 30374d77 step 2: the take editor's Raw / Auto-Warp mode, same file and same lock.
+    // false (Raw) when the file or the key is missing: nothing changes for anyone who never
+    // set it. save writes the one value and keeps every other key; no write when it already
+    // has that value or when the file cannot be parsed; false when the lock cannot be had
+    // within kSettingsLockTimeoutMs or nothing could be written. Message thread.
+    static bool loadAutoWarpOnOpen();
+    static bool saveAutoWarpOnOpen (bool on);
     // Longest wait for the settings file lock held by another process (or thread).
     static constexpr int kSettingsLockTimeoutMs = 300;
     // True once this instance has finished a capture (message thread); the flag is saved
@@ -1863,10 +2083,14 @@ public:
     static std::atomic<bool> testRefHintFromDefaults;   // teeth: the flag write rebuilds the file from nothing
     static std::atomic<bool> testNoCaptureHintHook;     // teeth: a capture does not save the flag
     static std::atomic<bool> testCaptureNotedFirst;     // teeth: a failed flag save is never retried
+    static std::atomic<bool> testCaptureKeepsFromFile;  // teeth (row 08809973): a capture leaves the loaded-file flag set
+    static std::atomic<int> testTailMutant;             // retroactive capture teeth: 1 = no bar-line alignment, 2 = a transport jump keeps the old audio, 3 = the tail fills while the host is stopped, 4 = Listen ignored, 5 = start position 0
+    juce::int64 tailWrittenForTest() const { return tail.written(); }
     static std::atomic<bool> testKeySaveNoAside;        // teeth: an unreadable file is replaced with no copy
     static std::atomic<bool> testKeyAsideFails;         // seam: the aside copy cannot be made
     static inline std::atomic<int> keySaveCallsForTest { 0 }; // counts calls of saveStoredKey
     static std::atomic<bool> testNoSettingsLock;        // teeth: the settings writers take no lock
+    static std::atomic<int> testSettingsLockTimeoutMs;  // >0: this process waits that long for the lock (settingslock case a, card d8f4f55d)
     static std::atomic<int> testFlagPauseAfterReadMs;   // seam: saveRefHintSeen makes <file>.readdone after its read, then waits this long before its write
     static juce::String settingsLockNameForTest();      // the lock name of the settings file in use
     bool refHintSavedForTest() const { return refHintSaved; }
@@ -1890,6 +2114,22 @@ public:
     bool isRecordingSource() const { return capPhase.load() == capRecording; }
     // Finalises a finished take into the source. Returns true when the source changed.
     bool pollCapture();
+    // Retroactive capture: an opt-in rolling tail of the track audio (memory only, off by default,
+    // not saved with the state). While Listen is on and the host plays, the audio thread keeps the
+    // last 32 s. grabLastBars writes the last N bars (ending on the last bar line) as the source,
+    // the same way a finished capture does. Message thread.
+    void setListen (bool on) { listenOn.store (on, std::memory_order_release); }
+    bool isListening() const { return listenOn.load (std::memory_order_acquire); }
+    struct GrabResult
+    {
+        bool ok = false;
+        juce::String reason;       // when not ok
+        juce::int64 frames = 0;    // host-rate frames written
+        juce::int64 wanted = 0;    // host-rate frames for the bars asked
+        double startPpq = 0.0;     // host position of the first frame
+        bool partial() const { return ok && frames < wanted; }
+    };
+    GrabResult grabLastBars (int bars = 4);
     // Standalone drop / chooser (also used for finished captures).
     bool setSourceFile (const juce::File& wav);
     void clearSource();
@@ -1899,6 +2139,10 @@ public:
     double getSourceLengthS() const { return sourceLenS; }
     // Host tempo the source was captured at; 0 = unknown (no host tempo at capture).
     double getSourceBpm() const { return sourceBpm; }
+    // Row 08809973: true when the source is a file the user picked or dropped, false for a
+    // finished capture (and with no source). Not saved with the host state, so there is no
+    // old state to read: a restored instance has no source either way.
+    bool sourceIsLoadedFile() const { return sourceFromFile && sourceLoaded(); }
     bool sourceReady() const { return sourceLenS > 0.0 && sourceFile.existsAsFile(); }
     // The same from state, no file call: a source clip was loaded. For the editor's
     // tick; a clip deleted since is reported by prepareSourceJob when Generate is clicked.
@@ -1974,9 +2218,21 @@ public:
     int getKeyIndex() const;                // 0 = Auto
     void setKeyIndex (int index);
     juce::String getCaption() const;        // stored in state, not automatable
+    // SPEC-4 prompt history: per user (PromptHistory::defaultFile), message thread only.
+    // Each call re-reads the file first so two open instances merge instead of overwriting.
+    void recordPromptCaption (const juce::String& caption);   // on send
+    bool addPromptTag (const juce::String& tag);
+    bool removePromptTag (const juce::String& tag);
+    const PromptHistory& getPromptHistory() const noexcept { return promptHistory; }
+    void reloadPromptHistory() { promptHistory = PromptHistory::load (PromptHistory::defaultFile()); }
+    PromptHistory promptHistory;
     void setCaption (const juce::String& text);
     juce::String getLyrics() const;         // stored in state, not automatable
     void setLyrics (const juce::String& text);
+    juce::String getNegative() const;       // "avoid this" text, stored in state like the caption
+    void setNegative (const juce::String& text);
+    int getBars() const;                    // 0 = off (Duration field used)
+    void setBars (int bars);
     bool getInstrumental() const;           // true = lyrics are not sent
     void setInstrumental (bool on);
     // Bumped (message thread) on every setStateInformation so an open editor
@@ -1996,6 +2252,8 @@ public:
     struct GenSettings
     {
         juce::String caption, lyrics;
+        juce::String negative; // "Avoid"; absent in old presets = empty
+        int bars = 0;          // absent in old presets = 0 (off)
         bool instrumental = false;
         double bpm = 120.0;
         float duration = 30.0f;
@@ -2046,6 +2304,9 @@ public:
     void requestCollectionRefresh();
     bool setCollectionStarred (const CollectionItem& item, bool starred);
     bool renameCollectionItem (const CollectionItem& item, const juce::String& newName);
+    // SPEC-8: the user tags of an item from the text the editor box holds (parsed by
+    // CollectionStore::parseUserTags, so the stored list is the cleaned one); a refresh follows.
+    bool setCollectionTags (const CollectionItem& item, const juce::String& text);
     // To the Deleted folder beside it. note: the text of CollectionStore::remove; on
     // true it is set only when the info file had to stay in the Collection folder.
     bool removeFromCollection (const CollectionItem& item, juce::String* note = nullptr);
@@ -2058,9 +2319,10 @@ private:
     // getStateInformation never reads a ValueTree the UI is writing. Never
     // touched by the audio thread.
     mutable juce::SpinLock textLock;
-    juce::String textCaption, textLyrics;
+    juce::String textCaption, textLyrics, textNegative;
     juce::int64 textSeed = -1;
     int textKeyIndex = 0;
+    int textBars = 0;
     bool textInstrumental = false;
     int textModeId = 1;
     double textBpm = 120.0;
@@ -2082,6 +2344,7 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     bool standalone = false;
     juce::String dawKey;              // message thread; never written to plugin state
+    bool dawKeyPending = false;       // message thread; dawKey changed, settings file save deferred
     std::atomic<float>* levelMatchParam = nullptr; // cached in ctor
     std::atomic<float>* followHostParam = nullptr; // cached in prepareToPlay (L230)
     bool wasCapturing = false;        // audio thread
@@ -2089,6 +2352,7 @@ private:
     std::atomic<double> capEndPpq { -1.0 }; // audio thread writes at start
     double capLastPpq = 0.0;          // audio thread
     juce::File sourceFile;            // message thread
+    bool sourceFromFile = false;      // message thread: set by setSourceFile, cleared by pollCapture and clearSource
     bool firstCaptureNoted = false;   // message thread, see firstCaptureDone
     bool refHintSaved = false;        // message thread: the flag write succeeded; until then each capture tries once
 #if defined (HSLINK_TEETH_NO_TEMPO_GATE)
@@ -2097,6 +2361,14 @@ private:
     double sourceLenS = 0.0, sourceStartPpq = 0.0, sourceBpm = 0.0;   // sourceBpm 0 = unknown, never 120
 #endif
     int captureSerial = 0;
+    // Retroactive capture (see grabLastBars). tail: the audio thread writes, the message thread reads.
+    RollingTail::Tail tail;
+    std::atomic<bool> listenOn { false };
+    std::atomic<double> tailEndPpq { 0.0 }, tailBpm { 0.0 }, tailQuartersPerBar { 4.0 };
+    double tailRate = 48000.0;      // the rate prepareToPlay was given (message thread, audio stopped)
+    double tailExpectPpq = -1.0;    // audio thread: where the next block starts if the host runs on
+    bool tailDirty = false;         // audio thread: the tail holds audio
+    bool adoptCapturedFile (const juce::File& wav, double startPpq, double bpm, bool bpmKnown); // message thread
     juce::int64 previewClock = 0;     // audio thread
     bool lastPreviewPlay = false;     // audio thread
     void trimTakesLocked();

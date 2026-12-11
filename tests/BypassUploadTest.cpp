@@ -76,8 +76,8 @@ int main()
         "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
     if (! stub.existsAsFile())
     {
-        std::printf ("  [INFO] stub not found, skipped\n");
-        return 1;
+        std::printf ("  [SKIPPED] stub not found (set HSLINK_STUB), not a pass: exit 77\n");
+        return 77; // 77 = skipped, counted by the runner as SKIPPED, never as pass
     }
     juce::ChildProcess server;
     check (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3921", 0), "stub started");

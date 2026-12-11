@@ -11,6 +11,7 @@
 #include "PluginProcessor.h"
 #include "TakePeaks.h"
 #include "WarpMarkers.h"
+#include "SliceMarkers.h"
 
 // Pure helpers of the take editor (no GUI): pixel to frame mapping, the crop clamp,
 // the handle pick rule and the result text. Tests call them directly.
@@ -104,6 +105,10 @@ namespace TakeEditorMath
     bool gridUsable (const Grid& grid, double sampleRate);
     // The frame of beat k. Only for a usable grid.
     juce::int64 beatFrame (const Grid& grid, double sampleRate, double k);
+    // Slice by grid: the frames of every stepBeats-th beat from the downbeat (beat 0, +-step, ...),
+    // each the beatFrame of its beat, inside 0..length-1, rising. Empty when the grid is not usable,
+    // stepBeats is not positive and finite, or length is 0.
+    std::vector<juce::int64> gridLineFrames (const Grid& grid, double sampleRate, juce::int64 length, double stepBeats);
     // A dragged crop point on the grid. frame at or outside a file end (<= 0, >= length)
     // stays: the file ends are always reached. Else the nearest beat; when that beat is
     // closer than minLen to other (the crop point that is not dragged), the next beat
@@ -354,6 +359,8 @@ namespace TakeEditorMath
     // mutRulerAlwaysClip = the ruler stops short of the playhead readout even when it is hidden.
     // mutLoopBodyNoKeep = a loop bar body drag moves the start only (length not kept).
     // mutWarpLimitNever = a marker drag that hits its limit never sets the limit cue.
+    // Card 5f6c3a3d round A: mutWarpRatioNever = a drag that leaves a segment outside the
+    // stretch range 0.5..2.0 sets no cue; mutWarpAddNoCue = a refused marker add sets no cue.
     // R3 (takequant group): mutQuantNoStrength = quantize moves every selected marker all
     // the way (strength ignored); mutQuantDetectedGrid = Quantize uses the detected grid,
     // not the grid in effect; mutSelLoopNoBounds = Select in loop selects every marker;
@@ -372,7 +379,7 @@ namespace TakeEditorMath
                   mutResetMovedOnly, mutTagTight, mutRulerAlwaysClip,
                   mutLoopSnapBeats, mutGridFloorBeat,
                   mutGridEditIgnored, mutGridNoWrap, mutGridBpmMovesDownbeat, mutGridNotStored, mutGridMarkersStale,
-                  mutLoopBodyNoKeep, mutWarpLimitNever,
+                  mutLoopBodyNoKeep, mutWarpLimitNever, mutWarpRatioNever, mutWarpAddNoCue,
                   mutQuantNoStrength, mutQuantDetectedGrid, mutSelLoopNoBounds, mutLoopBodyNoSnap, mutLoopBodyStillWrites,
                   mutUndoSkipsGrid, mutDragStepPerMove,
                   mutCueOnLane, mutLoopMovesOther, mutWarpResetsNoHost, mutGridDropsHand, mutFitIgnoresTakeBpm,
@@ -475,7 +482,8 @@ public:
         std::vector<WarpMarkers::Marker> warpMarkers; // C1: stored warp (HslinkTakeEntry), empty = auto
         bool warpMarkersEdited = false;
         double warpTagBpm = 0.0;
-        double takeBpm = 0.0;     // the take's measured or estimated tempo, 0 = none: Fit to bars opens on it
+        std::string slicesText;   // slicing: the stored slice markers (SliceMarkers::encode), empty = none
+        double takeBpm = 0.0;    // the take's measured or estimated tempo, 0 = none: Fit to bars opens on it
         TempoMeasure::Result tempo; // F1: the take's measurement (onsets, level), level none = not measured
     };
 
@@ -513,11 +521,26 @@ public:
     // a drag that is on goes on: its next step snaps on the new grid.
     void setLiveGrid (const TakeEditorMath::Grid& grid, const juce::String& tempoText);
     // F1: the take's measurement for AUTO-WARP, kept current like the grid.
-    void setLiveTempo (const TempoMeasure::Result& tempo) { take.tempo = tempo; refreshButtons(); }
+    void setLiveTempo (const TempoMeasure::Result& tempo) { take.tempo = tempo; refreshButtons(); maybeAutoWarpOnOpen(); }
+    // Card 30374d77 step 2: the stored Raw / Auto-Warp mode. false = Raw (the default, nothing
+    // changes); true = a take that opens with no warp of its own gets AUTO-WARP once, when its
+    // length and a medium-or-better measurement are both known (whichever comes last). Set
+    // before open(). Takes with stored markers, and takes the user edits first, are never touched.
+    void setAutoWarpOnOpen (bool on) { autoWarpMode = on; }
     // F1: AUTO-WARP (test hook = the button's onClick). Returns the marker count placed
     // from tracked beats, 0 when the measurement gave none (grid markers then).
 #if defined (HSLINK_TEST_HOOKS)
+    // SPEC-7 slice 2 hooks. abMutantForTest (teeth): 1 = Ctrl+B ignored, 2 = no sync from the processor, 3 = old zoom-row slot.
+    static inline std::atomic<int> abMutantForTest { 0 };
+    juce::Rectangle<int> abBoundsForTest() const { return abButton.getBounds(); }
+    juce::String abTextForTest() const { return abButton.getButtonText(); }
+    bool abLitForTest() const { return abButton.getToggleState(); }
+    void clickAbForTest() { abButton.setToggleState (! abButton.getToggleState(), juce::dontSendNotification); abButton.onClick(); }
+    void refreshAuditionForTest() { refreshAudition(); }
     int autoWarpForTest() { return autoWarp(); }
+    int autoWarpOpenCallsForTest() const { return autoWarpOpenCalls; }
+    bool autoWarpPendingForTest() const { return autoWarpPending; }
+    static std::atomic<bool> testAutoOpenIgnoresMode, testAutoOpenNoGate, testAutoOpenOverStored; // teeth AO_IGNORES_MODE, AO_NO_GATE, AO_OVER_STORED
     bool autoWarpEnabledForTest() const { return autoWarpButton.isEnabled(); }
 #endif
     struct AutoWarpInfo { double bpm = 0.0, downbeatSec = 0.0, hostBpm = 0.0, confidence = 0.0; int level = 0, beats = 0, markers = 0; };
@@ -580,6 +603,14 @@ public:
     std::function<bool (const juce::File&, const TakeEdit::GridEdit&)> onSetGrid; // R1b: stores the hand grid on the take
     // C1: stores the warp on the take (markers, edited flag, tag tempo); empty markers = auto.
     std::function<bool (const juce::File&, const std::vector<WarpMarkers::Marker>&, bool, double)> onSetWarp;
+    // Slicing: stores the take's slice markers as SliceMarkers::encode text (empty = none).
+    std::function<bool (const juce::File&, const std::string&)> onSetSlices;
+    // Slice export (slice 4c). onPlanSlices: how many files the export would write and whether
+    // that is over the cap (HotStepLinkProcessor::planSliceExport). onExportSlices: queues the
+    // export (requestSliceExport) and returns its ticket, 0 = not queued (whyNot says why).
+    // The report comes back through onReport / onJobState like any edit.
+    std::function<HotStepLinkProcessor::SlicePlan (const juce::File&)> onPlanSlices;
+    std::function<juce::uint64 (const juce::File&, bool asTakes, juce::String& whyNot)> onExportSlices;
     std::function<juce::uint64 (const juce::File&, const TakeEdit::EditData&, const TakeEdit::EditOptions&, juce::String& whyNot)> onApply;
     std::function<bool (juce::uint64 ticket, HotStepLinkProcessor::TakeEditReport&)> onReport;
     // getTakeEditState of the processor. The 30 s of kApplyTimeoutMs start when the job
@@ -611,6 +642,10 @@ public:
     std::function<void (const std::vector<WarpMarkers::Marker>&)> onAuditionWarp;
     std::function<void()> onAuditionStop;
     std::function<void (bool)> onAuditionLoop;
+    // SPEC-7 A/B: on = audition the untouched take at the same spot (level-matched).
+    std::function<void (bool)> onAuditionCompare;
+    std::function<bool()> onAuditionComparing; // the processor's live A/B state
+    void toggleCompare(); // A/B button and Ctrl+B
     // Metronome: the Click toggle, with the take's grid tempo and first beat (seconds).
     std::function<void (bool on, double bpm, double downbeatSec)> onAuditionClick;
 #if defined (HSLINK_TEST_HOOKS)
@@ -735,6 +770,7 @@ public:
     juce::uint64 waitTicketForTest() const { return waitTicket; } // 0 = no Apply is waited for
     juce::String resultTextForTest() const { return resultLabel.getText(); }
     juce::String resultTipForTest() { return resultLabel.getTooltip(); }
+    juce::String applyWarpTipForTest() { return applyWarpButton.getTooltip(); }
     float resultTextPxForTest() const;   // q3c: drawn width of the result text, px
     int resultRowPxForTest() const { return resultLabel.getWidth(); }
     bool resultIsErrorForTest() const; // the result line is in the error colour
@@ -944,6 +980,7 @@ public:
         double warpTagBpm = 0.0;
         double fadeInMs = 0.0, fadeOutMs = 0.0, loopXfadeMs = 0.0, gainDb = 0.0; // F1 level shaping
         bool reverse = false;
+        SliceMarkers::State slices; // slicing: sensitivity, markers (pinned or detected), suppressed frames
         bool sameEdit (const UndoSnapshot& o) const;
     };
     static constexpr int kUndoCap = 100;
@@ -953,6 +990,43 @@ public:
     bool undoForTest() { return undo(); }
     bool redoForTest() { return redo(); }
     int undoDepthForTest() const { return (int) undoStack.size(); }
+    SliceMarkers::State& slicesForTest() { return slices; }
+    // teeth: 1 SL_SNAP_NO_SLICES (a snapshot leaves the slices out), 2 SL_NOT_STORED (no onSetSlices),
+    // 3 SL_OPEN_WIPES_SLICES (open ignores the stored text), 4 SL_CANCEL_KEEPS (Cancel keeps the slices)
+    static std::atomic<int> testSliceMutant;
+    // Slice 4c teeth (same variable): 5 SLU_CAP_NO_CONFIRM (over the cap the first click exports),
+    // 6 SLU_WAV_IGNORED (WAV only still makes takes), 7 SLU_SENS_NO_APPLY (the slider does not
+    // filter the markers), 9 SLU_LANE_NO_ADD (a click in the lane adds nothing), 10 SLU_DETECT_EACH_SLIDE (every
+    // slider step runs detection again: counted by detectRunsForTest)
+    bool sliceModeForTest() const { return sliceButton.getToggleState(); }
+    int warpFlagsDrawnForTest() const { return warpFlagsDrawn; }
+    int warpLinesDrawnForTest() const { return warpLinesDrawn; }
+    int laneCuesDrawnForTest() const { return laneCuesDrawn; }
+    int readoutWidthForTest() const { return readoutLabel.getWidth(); }
+    void setWarpHostNoteForTest (const juce::String& t) { warpHostNote = t; syncFooterLine(); repaint(); }
+    void setSliceModeForTest (bool on) { sliceButton.setToggleState (on, juce::dontSendNotification); sliceModeChanged(); }
+    bool onsetsReadyForTest() const { return onsetsReady; }
+    int onsetCountForTest() const { return (int) onsetList.size(); }
+    int detectRunsForTest() const { return detectRuns; }
+    void setSliceSensForTest (double sens) { sliceSensBox.setValue (sens * 100.0, juce::sendNotificationSync); }
+    bool sliceLaneClickForTest (juce::int64 frame) { return addSliceAt (frame); }
+    int sliceByGridForTest (double stepBeats) { return sliceByGrid (stepBeats); }
+    juce::Button& sliceBeatButtonForTest() { return sliceBeatButton; }
+    juce::Button& sliceBarButtonForTest() { return sliceBarButton; }
+    bool sliceRemoveForTest (int i) { return removeSlice (i); }
+    void sliceDragForTest (int i, juce::int64 frame) { beginGesture(); sliceDragMove (i, frame); endGesture(); }
+    int sliceHitForTest (juce::Point<int> p) const { return sliceMarkerAt (p); }
+    void sliceReleaseForTest (int i, bool moved) { sliceReleased (i, moved); }
+    bool auditionSliceForTest (int i) { return auditionSlice (i); }
+    juce::int64 frameAtLaneXForTest (int x) const { return TakeEditorMath::frameAtX (view(), (double) x - waveArea.getX()); }
+    int xOfFrameForTest (juce::int64 f) const { return waveArea.getX() + (int) std::floor (TakeEditorMath::xOfFrame (view(), f)); }
+    void exportSlicesForTest() { sliceExportButton.onClick(); }
+    void setSliceWavOnlyForTest (bool on) { sliceWavButton.setToggleState (on, juce::dontSendNotification); }
+    bool sliceExportEnabledForTest() const { return sliceExportButton.isEnabled(); }
+    bool sliceSensEnabledForTest() const { return sliceSensBox.isEnabled(); }
+    bool sliceCapArmedForTest() const { return sliceCapArmed; }
+    juce::String sliceExportTextForTest() const { return sliceExportButton.getButtonText(); }
+    juce::Rectangle<int> sliceExportBoundsForTest() const { return sliceExportButton.getBounds(); }
     int historyTakesForTest() const { return (int) histories.size(); }
 #endif
     // C3: the undo history of a take is kept for the session across Close and reopen;
@@ -998,6 +1072,8 @@ private:
         std::mutex lock;
         TakePeaks::Data header;                       // lock
         std::shared_ptr<const TakePeaks::Data> done;  // lock
+        std::atomic<int> onsetGen { 0 };              // slice 4c: 0 not asked, 1 running, 2 done (list may be empty), 3 failed
+        std::vector<SliceMarkers::Onset> onsets;      // lock
     };
     std::shared_ptr<Shared> shared;
     int seenGeneration = 0, seenPercent = -1;
@@ -1015,6 +1091,7 @@ private:
     int channels = 0;
 
     TakeEditorMath::View view() const;
+    TakeEditorMath::View sliceView() const; // the lane view the slice gestures map through (teeth: 11 = whole take)
     TakeEditorMath::Handle handleAt (juce::Point<int> p) const;
     TakeEditorMath::Handle flagAt (juce::Point<int> p) const; // loop flags: the loop lane only
     TakeEditorMath::Handle dragging = TakeEditorMath::handleNone;
@@ -1096,12 +1173,16 @@ private:
     juce::int64 sentRegionStart = -2, sentRegionEnd = -2; // the region last given to the audition
     void refreshAudition(); // the Play and Stop buttons from onAuditionState
     int auditionShown = -1;
+    int compareShown = -1;
+    void showCompare (bool on);
     int playheadOverlayW = 0;       // test override of the overlay width, 0 = kPlayheadOverlayW
     juce::int64 playheadFrame = -1; // frame of the file the playhead is drawn at, -1 = hidden
     void setPlayhead (juce::int64 frame);
     // Warp markers (round 2a). mutable: built lazily from paint and the test reads.
     mutable std::vector<WarpMarkers::Marker> warpMarkers;
     mutable bool warpBuilt = false;
+    mutable int laneCuesDrawn = 0;
+    mutable int warpFlagsDrawn = 0, warpLinesDrawn = 0; // set by the last paint (test hook: warpDrawnForTest)
     bool markersEdited = false; // a marker added or removed by hand since the auto placement
     int warpDrag = -1;              // marker index in the drag, -1 = none
     // R2: a marker drag that hit its limit: that marker draws red and a short status
@@ -1131,10 +1212,48 @@ private:
     juce::int64 warpDragTarget (juce::int64 dst, bool shiftDown) const; // marker drag snap
     void releaseDrag(); // mouseUp body
     void warpDragMove (juce::int64 frame, bool shiftDown); // one drag step of marker warpDrag (mouse and shot hook)
+    void setWarpLimitCue (int marker, const juce::String& text); // red marker + lane cue, fades (R2)
+    bool noteWarpRatio (std::size_t i);                          // round A: a segment next to marker i is past the stretch range
+    void noteWarpAddRefused (juce::int64 src);                   // round A: a marker add was refused by the gap rule
     void warpMarkerDoubleClicked (int i); // remove, or reset an end anchor
     void ensureWarp() const;
     void storeWarp(); // C1: hands the warp to onSetWarp
+    void storeSlices(); // slicing: hands the slice markers (as text) to onSetSlices
+    SliceMarkers::State slices; // slicing: the take's slice markers, saved and undone with the other edits
+    std::string slicesTextOf (const SliceMarkers::State& st) const; // empty state = empty text
+    // Slice 4c: the slice mode of the warp lane (SLICE toggle), the cached onset list, the lane
+    // gestures and the export. Slice markers are source frames of the file.
+    void sliceModeChanged();                         // SLICE toggled: lane gestures switch, detection starts once
+    void startOnsets();                              // the onset detection of take.temp on the panel's pool thread
+    void applyOnsets();                              // the first detection of a take with no markers: markers at the default sensitivity
+    void setSliceSens (double sens);                 // the slider: re-filters the cached onsets, pinned markers stay
+    static constexpr int kSliceClickPx = 3;          // a slice flag press that moves less than this is a click
+    void sliceReleased (int i, bool moved);          // the press on flag i ended: a click plays the slice
+    bool auditionSlice (int i);                      // play slice i once (marker to the next marker or the crop end)
+    int sliceMarkerAt (juce::Point<int> p) const;    // the slice marker whose flag is under p in the lane, else -1
+    bool addSliceAt (juce::int64 frame);             // a click in the lane: a pinned marker, one undo step
+    int sliceByGrid (double stepBeats);              // By beat / By bar: the markers become pinned ones on every stepBeats-th grid line, one undo step; 0 and nothing changed when there is no usable grid
+    bool removeSlice (int i);                        // Alt + click: removed, a detected one is remembered as suppressed
+    void sliceDragMove (int i, juce::int64 frame);   // one drag step of marker i
+    void exportSlices();                             // the Export slices button
+    void showSliceReport (const HotStepLinkProcessor::TakeEditReport& r);
+    void paintSlices (juce::Graphics& g) const;      // lines through the wave
+    void paintSliceLane (juce::Graphics& g) const;   // flags in the lane
+    bool sliceMode() const { return sliceButton.getToggleState(); }
+    std::vector<SliceMarkers::Onset> onsetList;      // the full detected list, cached for the take
+    bool onsetsReady = false, onsetsStarted = false;
+    int seenOnsetGen = 0, detectRuns = 0, sliceDrag = -1, sliceDownX = 0;
+    bool sliceMoved = false;
+    bool sliceCapArmed = false, exportingSlices = false;
+    int sliceArmedCount = 0, sliceArmedMarkers = 0; // the slice count the over-the-cap question was asked for, and the marker count then
+    SliceMarkers::State sliceSensBefore;
+    juce::TextButton sliceButton { "SLICE" }, sliceExportButton { "Export slices" }, sliceWavButton { "WAV only" };
+    juce::TextButton sliceBeatButton { "By beat" }, sliceBarButton { "By bar" };
+    juce::Slider sliceSensBox; // 0..100 %: how many of the detected onsets become markers
     int autoWarp(); // F1: grid + warp markers from the tracked beats, one undo step
+    void maybeAutoWarpOnOpen(); // card 30374d77 step 2: the one automatic AUTO-WARP of a take that just opened
+    bool autoWarpMode = false, autoWarpPending = false, autoWarpOpening = false;
+    int autoWarpOpenCalls = 0;
     Take openedWarp; // C1: the take as opened; Cancel stores its warp again
     int warpMarkerAt (juce::Point<int> p) const;
     void paintWarp (juce::Graphics&) const;
@@ -1186,7 +1305,7 @@ private:
     int axisTickX (double t, double t0, double pxPerSec) const; // one source for the seconds tick x
     // v5b R1 frame: wave panel (ruler..scroll bar) beside the GRID EDIT pad, the zoom row and
     // the two card rows anchored to the plate bottom; the planned waveform takes the spare height.
-    juce::Rectangle<int> wavePanelFrame, waveFrame, gridPadFrame, zoomFrame, footerFrame;
+    juce::Rectangle<int> wavePanelFrame, waveFrame, gridPadFrame, zoomFrame, sliceFrame, footerFrame;
     juce::Rectangle<int> footerTextFrame; // F4b: the footer slice between Reset and Cancel
     juce::Rectangle<int> cardFrames[4]; // TIMING & GRID, WARP & QUANTIZE, FADES & LEVEL, REGION & SPLICE
     void paintLayoutFrame (juce::Graphics&) const;
@@ -1219,6 +1338,7 @@ private:
     juce::TextButton snapGridButton { "Snap" }, zeroButton { "Zero-X" }, fitButton { "Fit to bars" },
                      loopButton { "Loop" };
     juce::TextButton playButton { "Play" }, stopButton { "Stop" }, loopHalfButton { "Loop /2" }, loopDoubleButton { "Loop x2" };
+    juce::TextButton abButton { "A: Edit" }; // SPEC-7: lit = B, the untouched take
     StepperSlider repeatsBox;
     StepperSlider gridResBox; // manual grid resolution (phase 2): -6..6, 0 = automatic
     juce::TextButton closeButton { "Close" }, resetButton { "Reset" }, cancelButton { "Cancel" }, applyButton { "Send to takes" },

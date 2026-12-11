@@ -13,6 +13,9 @@ std::atomic<bool> CollectionStore::testNoRootGuard { false };
 std::atomic<bool> CollectionStore::testFailSidecar { false };
 std::atomic<bool> CollectionStore::testFailSidecarMove { false };
 std::atomic<bool> CollectionStore::testFailRemoveRollback { false };
+std::atomic<int> CollectionStore::testTagMutant { 0 };
+std::atomic<int> TempoResolve::testRephaseMutant { 0 };
+std::atomic<int> TempoResolve::testDragGridMutant { 0 };
 #endif
 
 // ---- TempoResolve: pure ----------------------------------------------------------
@@ -155,6 +158,24 @@ double TempoResolve::downbeatOffsetToApply (double measuredOffsetSec, double con
     return measuredOffsetSec;
 }
 
+juce::int64 TempoResolve::pickupPadFrames (double downbeatSec, double bpm, int beatsPerBar, double sampleRate)
+{
+    if (! std::isfinite (downbeatSec) || std::abs (downbeatSec) < kNegligibleDownbeatSec || ! std::isfinite (bpm)
+        || ! (bpm > 0.0) || beatsPerBar < 1 || ! std::isfinite (sampleRate) || ! (sampleRate > 0.0))
+        return 0;
+    const double bar = sampleRate * 60.0 / bpm * (double) beatsPerBar;
+    double into = std::fmod (downbeatSec * sampleRate, bar);
+    if (into < 0.0)
+        into += bar;
+    const double pad = bar - into;
+    // Within the measurement tolerance of a bar line (either side): already on the bar, no
+    // lead-in. Without this a downbeat of 1.2 ms read as "almost a whole bar late".
+    const double tol = kPadOnBarToleranceSec * sampleRate;
+    if (into < tol || pad < tol)
+        return 0;
+    return (juce::int64) std::llround (pad);
+}
+
 TempoResolve::Resolved TempoResolve::applyFitBars (const Resolved& resolved, double userFitBpm, const TempoMeasure::Result* measured)
 {
     if (resolved.source == Source::fileName || ! hostBpmUsable (userFitBpm))
@@ -175,50 +196,102 @@ TempoResolve::Resolved TempoResolve::applyFitBars (const Resolved& resolved, dou
 
 TempoResolve::Resolved TempoResolve::rephase (const Resolved& r, const TempoMeasure::Result& measured, const std::vector<TempoMeasure::Onset>& onsets)
 {
-#if 1 // W2 open: rephase is off (returns its input) until it finds the real take's downbeat; see docs/KNOWN_ISSUES.md
-    if (true)
-        return r;
+#if defined (HSLINK_TEST_HOOKS)
+    const int mutant = testRephaseMutant.load();
+#else
+    const int mutant = 0;
 #endif
     const double rel = relationTo (measured.bpm, r.bpm);
-    if (onsets.empty() || rel == 0.0 || rel == 1.0 || ! (r.bpm > 0.0))
+    if (mutant == 1 || onsets.empty() || rel == 0.0 || rel == 1.0 || ! (r.bpm > 0.0))
         return r;
-    // Candidates sit on the resolved grid: the estimate's downbeat, then one resolved
-    // beat (60 / r.bpm) further for each j. Stepping by the estimate's beat lands
-    // between resolved beats at 3:2 and only ever offers offbeats.
-#if defined (HSLINK_TEETH_REPHASE_EST) // teeth only: the old step by the estimate's beat, 3 candidates
-    const double period = 60.0 / measured.bpm, bar = 4.0 * 60.0 / r.bpm;
-    const int nCand = 3;
-#else
-    const double period = 60.0 / r.bpm, bar = 4.0 * period;
-    const int nCand = 4;
-#endif
-    const double base = measured.downbeatSec;
-    int bestK = 0;
-    double bestScore = -1.0, bestSec = base;
-    for (int k = 0; k < nCand; ++k)
+    // The resolved beat is the estimate's beat divided by the relation (3:2: 132 gives 88),
+    // so the grid follows the take's own tempo, not the rounded file name or host tempo.
+    const double period = 60.0 * rel / measured.bpm, bar = 4.0 * period;
+    // Closeness of t to the nearest point of the grid origin + n * step: 1 on it, 0 at
+    // kRephaseTolSec and beyond (a triangle, so the best phase is the middle of the pile).
+    auto closeness = [] (double t, double origin, double step)
     {
-        const double d = base + period * (double) k;
+        double pos = std::fmod (t - origin, step);
+        if (pos < 0.0)
+            pos += step;
+        return std::max (0.0, 1.0 - std::min (pos, step - pos) / kRephaseTolSec);
+    };
+    // 1. Where the resolved beats sit in the file. The estimate's own downbeat is on a beat
+    //    of the estimate, which at 3:2 or 2:3 is mostly not on a resolved beat, so stepping
+    //    from it can never reach beat 1: the phase comes from the onsets.
+    double phase = measured.downbeatSec;
+    if (mutant != 2) // 2 = teeth: the old way, the estimate's phase kept
+    {
+        const double stepSec = 0.001;
+        const int steps = (int) std::ceil (period / stepSec);
+        double bestPhase = 0.0, bestPhaseScore = -1.0;
+        for (int s = 0; s < steps; ++s)
+        {
+            const double ph = stepSec * (double) s;
+            double score = 0.0;
+            for (const auto& on : onsets)
+                score += on.strength * closeness (on.sec, ph, period);
+            if (score > bestPhaseScore)
+            {
+                bestPhaseScore = score;
+                bestPhase = ph;
+            }
+        }
+        if (! (bestPhaseScore > 0.0))
+            return r;
+        phase = bestPhase;
+    }
+    // 2. Which of the 4 beats of the bar is beat 1: the one the most onset strength sits on.
+    //    A pile that is not clearly the biggest (kRephaseMargin) leaves the downbeat as it was.
+    int bestK = 0;
+    double bestScore = -1.0, secondScore = 0.0;
+    for (int k = 0; k < 4; ++k)
+    {
+        const double d = phase + period * (double) k;
         double score = 0.0;
         for (const auto& on : onsets)
+            score += on.strength * closeness (on.sec, d, bar);
+        if (score > bestScore)
         {
-            double pos = std::fmod (on.sec - d, bar);
-            if (pos < 0.0)
-                pos += bar;
-            if (std::min (pos, bar - pos) <= kRephaseTolSec)
-                score += on.strength;
-        }
-        if (score > bestScore) // strictly more: a tie keeps the lower k
-        {
+            secondScore = juce::jmax (secondScore, bestScore);
             bestScore = score;
             bestK = k;
-            bestSec = d;
+        }
+        else
+            secondScore = juce::jmax (secondScore, score);
+    }
+    // 3. No clear winner (the detector's strengths barely tell beat 1 from the others on a
+    //    drum take: a ratio of about 1.06): do not guess the beat, but still put the estimate's
+    //    downbeat on the nearest beat of the grid, so it is on a beat of the take and moves
+    //    by at most half a beat.
+    double d = phase + period * (double) bestK;
+    if (! (bestScore > 0.0) || bestScore < kRephaseMargin * secondScore)
+        d = phase + period * std::round ((measured.downbeatSec - phase) / period);
+    Resolved out = r;
+    out.downbeatSec = d - bar * std::floor (d / bar); // the first bar start at or after 0, as the measured downbeat is
+    return out;
+}
+
+TempoResolve::DragGrid TempoResolve::dragGridOf (const TempoMeasure::Result& measured, const Resolved& resolved)
+{
+    DragGrid g;
+    g.bpm = measured.bpm;
+    g.downbeatSec = measured.downbeatSec;
+#if defined (HSLINK_TEST_HOOKS)
+    if (testDragGridMutant.load() == 1)
+        return g;
+#endif
+    if (resolved.isFallback() && resolved.bpm > 0.0 && measuredCertain (measured))
+    {
+        const double rel = relationTo (measured.bpm, resolved.bpm);
+        if (rel > 0.0 && rel != 1.0)
+        {
+            g.bpm = resolved.bpm;
+            g.downbeatSec = resolved.downbeatSec;
+            g.related = true;
         }
     }
-    Resolved out = r;
-    // k = 0 is the estimate's downbeat as it was; another k is folded to the first bar
-    // start at or after 0, as the measured downbeat is.
-    out.downbeatSec = bestK == 0 ? base : bestSec - bar * std::floor (bestSec / bar);
-    return out;
+    return g;
 }
 
 const char* TempoResolve::sourceName (Source source)
@@ -316,6 +389,18 @@ juce::String CollectionStore::toJson (const CollectionItem& item)
     for (const auto& t : item.tags)
         tags.add (t);
     o->setProperty ("tags", tags);
+#if defined (HSLINK_TEST_HOOKS)
+    const bool dropUserTags = testTagMutant.load() == 2; // teeth: the write leaves them out
+#else
+    const bool dropUserTags = false;
+#endif
+    if (! item.userTags.isEmpty() && ! dropUserTags)
+    {
+        juce::Array<juce::var> userTags;
+        for (const auto& t : item.userTags)
+            userTags.add (t);
+        o->setProperty ("user_tags", userTags);
+    }
     o->setProperty ("source", item.sourceName);
     // Written only for a measured take, so a sidecar without them reads as not measured.
     if (item.tempoMeasured)
@@ -396,6 +481,11 @@ bool CollectionStore::fromJson (const juce::String& json, CollectionItem& item)
     if (const auto* arr = v.getProperty ("tags", {}).getArray())
         for (const auto& t : *arr)
             item.tags.add (t.toString());
+    item.userTags.clear();
+    if (const auto* arr = v.getProperty ("user_tags", {}).getArray())
+        for (const auto& t : *arr)
+            if (t.toString().isNotEmpty())
+                item.userTags.add (t.toString());
     item.sourceName = v.getProperty ("source", {}).toString();
     // Missing in every sidecar written before the measurement existed: not measured.
     item.tempoMeasured = (bool) v.getProperty ("tempo_measured", false);
@@ -728,6 +818,77 @@ bool CollectionStore::rename (const CollectionItem& item, const juce::String& ne
     return true;
 }
 
+juce::StringArray CollectionStore::parseUserTags (const juce::String& text)
+{
+#if defined (HSLINK_TEST_HOOKS)
+    const bool plain = testTagMutant.load() == 3; // teeth: keeps case and duplicates
+#else
+    const bool plain = false;
+#endif
+    juce::StringArray out;
+    juce::StringArray parts;
+    parts.addTokens (text.replaceCharacters (";\r\n", ",,,"), ",", "");
+    for (auto part : parts)
+    {
+        part = part.trim();
+        while (part.startsWithChar ('#'))
+            part = part.substring (1).trim();
+        // fold runs of white space (tab, double space) to one space
+        juce::String folded;
+        bool lastSpace = false;
+        for (auto c : part)
+        {
+            const bool sp = juce::CharacterFunctions::isWhitespace (c);
+            if (sp && lastSpace)
+                continue;
+            folded += sp ? juce::juce_wchar (' ') : c;
+            lastSpace = sp;
+        }
+        auto tag = plain ? folded : folded.toLowerCase();
+        tag = tag.substring (0, kMaxTagLen).trim();
+        if (tag.isEmpty() || (! plain && out.contains (tag)))
+            continue;
+        out.add (tag);
+        if (out.size() >= kMaxUserTags)
+            break;
+    }
+    return out;
+}
+
+juce::String CollectionStore::userTagsText (const juce::StringArray& tags)
+{
+    return tags.joinIntoString (", ");
+}
+
+bool CollectionStore::setUserTags (const CollectionItem& item, const juce::StringArray& tags, juce::String* error)
+{
+#if defined (HSLINK_TEST_HOOKS)
+    if (testDisabled.load())
+        return false;
+#endif
+    std::lock_guard<std::mutex> g (ioLock);
+    CollectionItem cur;
+    bool corrupt = false;
+    if (! isInsideRootLocked (item.wav) || ! readItemLocked (item.wav, cur, corrupt))
+    {
+        setError (error, "not a collection item");
+        return false;
+    }
+    if (corrupt)
+    {
+        setError (error, "the sidecar is unreadable and was left alone");
+        return false;
+    }
+    cur.sidecarMissing = false;
+    cur.userTags = tags;
+    if (! writeSidecar (cur))
+    {
+        setError (error, "could not write the collection sidecar");
+        return false;
+    }
+    return true;
+}
+
 bool CollectionStore::remove (const CollectionItem& item, juce::String* error)
 {
 #if defined (HSLINK_TEST_HOOKS)
@@ -780,10 +941,8 @@ bool CollectionStore::remove (const CollectionItem& item, juce::String* error)
         return true;
     bool rollback = true;
 #if defined (HSLINK_TEST_HOOKS)
-#if defined (HSLINK_TEST_HOOKS)
     if (testFailRemoveRollback.load())
         rollback = false; // teeth: the WAV is not put back
-#endif
 #endif
     if (wavResult == MoveToDeleted::moved && rollback
         && DeletedFolder::renameBack (wavInDeleted, item.wav))
@@ -831,8 +990,14 @@ std::vector<CollectionItem> CollectionStore::filter (const std::vector<Collectio
             continue;
         if (query.backend.isNotEmpty() && ! it.backend.equalsIgnoreCase (query.backend))
             continue;
+#if defined (HSLINK_TEST_HOOKS)
+        const bool searchUserTags = testTagMutant.load() != 1; // teeth: the filter ignores the user tags
+#else
+        const bool searchUserTags = true;
+#endif
         if (text.isNotEmpty() && ! it.name.containsIgnoreCase (text) && ! it.caption.containsIgnoreCase (text)
-            && ! it.tags.joinIntoString (" ").containsIgnoreCase (text))
+            && ! it.tags.joinIntoString (" ").containsIgnoreCase (text)
+            && ! (searchUserTags && it.userTags.joinIntoString (" ").containsIgnoreCase (text)))
             continue;
         out.push_back (it);
     }

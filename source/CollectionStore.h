@@ -59,8 +59,16 @@ namespace TempoResolve
     // finite, under kNegligibleDownbeatSec or beyond TakeEdit::kMaxGridDownbeatSec.
     // Threshold kDownbeatConfidence = medium, the same gate as measuredCertain.
     constexpr double kNegligibleDownbeatSec = 0.001;
+    // pickupPadFrames: a downbeat this close to a bar line (10 ms, the measurer's accuracy) needs no pad.
+    constexpr double kPadOnBarToleranceSec = 0.010;
     constexpr double kDownbeatConfidence = (double) TempoMeasure::Level::medium;
     double downbeatOffsetToApply (double measuredOffsetSec, double confidence, double threshold);
+    // Card 96f2fb35 slice 1 (pick B, non-destructive): frames of silence to put ahead of
+    // a take so its downbeat lands on a bar line of a host bar dropped at the file start.
+    // The pickup stays, as a bar of lead-in. 0 when the offset is under
+    // kNegligibleDownbeatSec, already within half a frame of a bar line, or bpm,
+    // beatsPerBar or sampleRate are unusable. Give it a gated offset (downbeatOffsetToApply).
+    juce::int64 pickupPadFrames (double downbeatSec, double bpm, int beatsPerBar, double sampleRate);
     // How an estimate relates to a known tempo: 1, 2, 0.5, 1.5 or 2/3 when it is within
     // kRelationTol of that multiple of known, else 0 (unrelated or not positive).
     constexpr double kRelationTol = 0.03;
@@ -77,11 +85,31 @@ namespace TempoResolve
     Resolved applyFitBars (const Resolved& resolved, double userFitBpm, const TempoMeasure::Result* measured = nullptr);
     // When the grid tempo is a related pulse of the estimate (2:1, 1:2, 3:2, 2:3, not 1:1)
     // the estimate's downbeat may sit on a beat of the estimate that is not beat 1 of the
-    // grid's bar. Tries measured.downbeatSec + k * the estimate's beat period, k = 0, 1, 2,
-    // and keeps the k with the most onset strength within kRephaseTolSec of beat 1 of the
-    // grid's 4-beat bars (ties: k = 0). No onsets, no relation or 1:1: r unchanged.
+    // grid's bar (W2). Two steps on the take's onsets, at the grid beat measured.bpm / relation:
+    // the phase of the grid (the offset of its beats in the file with the most onset strength
+    // within kRephaseTolSec), then which of the 4 beats of the bar carries the most strength.
+    // That beat is the downbeat when it beats the next best by kRephaseMargin, else the
+    // estimate's downbeat goes to the nearest beat of the grid (at most half a beat). No
+    // onsets, no relation or 1:1: r unchanged.
     constexpr double kRephaseTolSec = 0.015;
+    constexpr double kRephaseMargin = 1.2;
+#if defined (HSLINK_TEST_HOOKS)
+    // Teeth: 1 = off (r comes back), 2 = the old phase (the estimate's own downbeat, not the onsets').
+    extern std::atomic<int> testRephaseMutant;
+#endif
     Resolved rephase (const Resolved& r, const TempoMeasure::Result& measured, const std::vector<TempoMeasure::Onset>& onsets);
+    // Card 96f2fb35, the DAW drag and the db tag: the grid whose bar line the downbeat is put
+    // on. The estimate's own tempo and downbeat (the first drag slices), except a take whose
+    // resolved tempo is a fallback (file name, host, Fit to bars) that the estimate relates to
+    // as 2:1, 1:2, 3:2 or 2:3 (not 1:1): there the bar is 4 beats of the resolved tempo and
+    // beat 1 is the rephased downbeat, as in the take editor grid. related says which one.
+    // The caller gates downbeatSec with downbeatOffsetToApply.
+    struct DragGrid { double bpm = 0.0; double downbeatSec = 0.0; bool related = false; };
+    DragGrid dragGridOf (const TempoMeasure::Result& measured, const Resolved& resolved);
+#if defined (HSLINK_TEST_HOOKS)
+    // Teeth: 1 = dragGridOf always gives the estimate's own tempo and downbeat (the code before).
+    extern std::atomic<int> testDragGridMutant;
+#endif
     // "none" / "measured" / "file_name" / "host" (the sidecar key tempo_source), and back
     // (anything else: none).
     const char* sourceName (Source source);
@@ -151,6 +179,9 @@ struct HslinkTakeEntry
     std::vector<WarpMarkers::Marker> warpMarkers;
     bool warpMarkersEdited = false;
     double warpTagBpm = 0.0;
+    // Slicing (row 57e25819): the slice markers of this take as SliceMarkers::encode wrote
+    // them (setTakeSlices). Empty = none. Saved in the state under the key slc.
+    std::string slicesText;
     // C1: restored from the saved state but its file is gone (no path found). Shown, never played.
     bool missing = false;
     // D2: the take's stable number (T<n>), given once when it is first listed and never
@@ -170,6 +201,9 @@ struct CollectionItem
     juce::int64 createdMs = 0, addedMs = 0;
     bool starred = false;
     juce::StringArray tags;      // always written; filled at add() by buildTags()
+    // SPEC-8: the tags the user typed for this item (setUserTags). Sidecar key user_tags,
+    // written only when there is at least one. Searched like tags; add() never touches them.
+    juce::StringArray userTags;
     // Measured tempo of the take, copied from it at add(). tempoMeasured false = not
     // measured (every sidecar written before the measurement existed reads like that).
     bool tempoMeasured = false;
@@ -241,6 +275,18 @@ public:
     bool setStarred (const CollectionItem& item, bool starred, juce::String* error = nullptr);
     bool rename (const CollectionItem& item, const juce::String& newDisplayName, juce::String* error = nullptr);
 
+    // SPEC-8 user tags. parseUserTags is pure: splits the typed text at commas, semicolons
+    // and line breaks, trims, drops a leading '#', folds inner white space to one space,
+    // lowercases, drops empty and duplicate entries, cuts each at kMaxTagLen characters and
+    // keeps at most kMaxUserTags, in the order typed. userTagsText is its inverse for the editor.
+    static constexpr int kMaxUserTags = 12;
+    static constexpr int kMaxTagLen = 24;
+    static juce::StringArray parseUserTags (const juce::String& text);
+    static juce::String userTagsText (const juce::StringArray& tags);
+    // Sidecar only, like setStarred. The list is stored as given (call parseUserTags first);
+    // an empty list removes the user_tags key.
+    bool setUserTags (const CollectionItem& item, const juce::StringArray& tags, juce::String* error = nullptr);
+
     // Moves the WAV and its sidecar into <root>/Deleted by plain rename (DeletedFolder.h).
     // Never deletes. false: the WAV and the sidecar are both where they were and the
     // item stays listed. true: the item is off the list; *error is set on true only in
@@ -277,6 +323,9 @@ public:
     // and counts as kept. testFailRemoveRollback: the WAV is not put back after that.
 #if defined (HSLINK_TEST_HOOKS)
     static std::atomic<bool> testFailSidecarMove, testFailRemoveRollback;
+    // SPEC-8 teeth, 0 = off. 1: filter ignores the user tags. 2: the sidecar write leaves the
+    // user tags out. 3: parseUserTags keeps case and duplicates.
+    static std::atomic<int> testTagMutant;
 #endif
 
 private:

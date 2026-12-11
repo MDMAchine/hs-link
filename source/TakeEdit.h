@@ -273,4 +273,9 @@ namespace TakeEdit
 #if defined (HSLINK_TEST_HOOKS)
     extern std::atomic<bool> testUntaggedWarp;
 #endif
+    // Tests only (teeth), false in the plugin: a warp render keeps the whole take, the
+    // behaviour before c97e894 (the S/E section is not cut out).
+#if defined (HSLINK_TEST_HOOKS)
+    extern std::atomic<bool> testWarpKeepsWholeTake;
+#endif
 }

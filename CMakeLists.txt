@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.22)
 set(PLUGIN_TARGET "HOTSTEP_LINK")
 set(PLUGIN_CODE   "Hslk")
 
-project(${PLUGIN_TARGET} VERSION 0.5.24)
+project(${PLUGIN_TARGET} VERSION 0.5.25)
 # project(VERSION) is the single version source: juce_add_plugin inherits it as JucePlugin_VersionString;
 # the console test app gets the same define below.
 set(CMAKE_CXX_STANDARD 17)
@@ -30,10 +30,25 @@ endif()
 set(JUCE_DIR "${_hslink_juce_default}" CACHE PATH "Path to a JUCE 8 checkout (env JUCE_DIR, else ../JUCE, else FetchContent)")
 # Default contract stub for live tests; override at runtime with env HSLINK_STUB.
 set(_hslink_stub_default "${CMAKE_CURRENT_SOURCE_DIR}/../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs")
-if(NOT EXISTS "${_hslink_stub_default}" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs")
-    get_filename_component(_hslink_stub_default "${CMAKE_CURRENT_SOURCE_DIR}/../../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs" ABSOLUTE)
+# First existing wins: a HOT-Step-CPP checkout one, two or three levels above this repo, then
+# env HOTSTEP_CPP_DIR. If none exists the default stays the first path and the live tests
+# print SKIPPED and exit 77 (never a pass).
+set(_hslink_stub_candidates
+    "${CMAKE_CURRENT_SOURCE_DIR}/../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs"
+    "$ENV{HOTSTEP_CPP_DIR}/server/scripts/daw-contract-stub.mjs")
+foreach(_c IN LISTS _hslink_stub_candidates)
+    if(EXISTS "${_c}")
+        get_filename_component(_hslink_stub_default "${_c}" ABSOLUTE)
+        break()
+    endif()
+endforeach()
+set(HSLINK_STUB_DEFAULT "${_hslink_stub_default}" CACHE FILEPATH "Default daw-contract-stub.mjs for live tests (HOT-Step-CPP checkout one to three levels above this repo, or env HOTSTEP_CPP_DIR)")
+# A cached path from an older configure that no longer exists must not keep the tests skipping.
+if(NOT EXISTS "${HSLINK_STUB_DEFAULT}" AND EXISTS "${_hslink_stub_default}")
+    set(HSLINK_STUB_DEFAULT "${_hslink_stub_default}" CACHE FILEPATH "Default daw-contract-stub.mjs for live tests" FORCE)
 endif()
-set(HSLINK_STUB_DEFAULT "${_hslink_stub_default}" CACHE FILEPATH "Default daw-contract-stub.mjs for live tests (HOT-Step-CPP checkout next to or one level above this repo)")
 if(EXISTS "${JUCE_DIR}/CMakeLists.txt")
     add_subdirectory(${JUCE_DIR} ${CMAKE_BINARY_DIR}/JUCE)
 else()
@@ -55,7 +70,7 @@ juce_add_plugin(${PLUGIN_TARGET}
     NEEDS_MIDI_OUTPUT        FALSE
     IS_MIDI_EFFECT           FALSE
     COPY_PLUGIN_AFTER_BUILD  FALSE
-    # macOS only (ignored on Windows): user-set Hot-Step URL is plain http, often a LAN or Tailscale IP.
+    # macOS only (ignored on Windows): the HOT-Step server address is plain http.
     PLIST_TO_MERGE           "<plist><dict><key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict><key>NSLocalNetworkUsageDescription</key><string>HOT-STEP LINK connects to your Hot-Step server on your network.</string></dict></plist>"
 )
 
@@ -73,6 +88,7 @@ target_sources(${PLUGIN_TARGET} PRIVATE
     source/PluginProcessor.cpp source/PluginProcessor.h
     source/PluginEditor.cpp    source/PluginEditor.h
     source/CollectionStore.cpp source/CollectionStore.h
+    source/PromptHistory.cpp   source/PromptHistory.h
     source/ExclusiveFile.cpp   source/ExclusiveFile.h
     source/DeletedFolder.cpp   source/DeletedFolder.h
     source/TempoMeasure.cpp    source/TempoMeasure.h
@@ -96,11 +112,11 @@ target_link_libraries(${PLUGIN_TARGET} PRIVATE
     juce::juce_recommended_warning_flags)
 
 # Console tests: host sync (R1b) and capture ring + WAV writer (R2a).
-# -DHSLINK_TEETH=BAD_SYNC, NO_RESAMPLE, NO_GAIN, NO_AUD_RESAMPLE, BAD_PPQ, NO_XFADE, NO_LOOP_END, NO_REGION, NO_SOURCE_GATE, KEY_IN_STATE, NO_MODEL, NO_SEED_KEY, NO_PEAKS, NO_LYRICS, NO_CAPTION_STATE, NO_POLL_GATE, BAD_PACK, NO_AB, NO_SANITIZE, NO_ROLE, EA_BYPASS_CUT, EA_FLAG_FIRST, EA_BYPASS_PUBLISH, NO_TEMPO_GATE, MIDI_SINGLE_TEMPO, URL_LEAK, URL_TYPED_SAVE, NO_PHASE, EA_NO_TRY, MIDI_CLEAN_FRESH or PRESETS
+# -DHSLINK_TEETH=BAD_SYNC, NO_RESAMPLE, NO_GAIN, NO_AUD_RESAMPLE, BAD_PPQ, NO_XFADE, NO_LOOP_END, NO_REGION, NO_SOURCE_GATE, KEY_IN_STATE, NO_MODEL, NO_SEED_KEY, NO_PEAKS, NO_LYRICS, NO_CAPTION_STATE, NO_POLL_GATE, BAD_PACK, NO_AB, NO_SANITIZE, NO_ROLE, EA_BYPASS_CUT, EA_FLAG_FIRST, EA_BYPASS_PUBLISH, NO_TEMPO_GATE, MIDI_SINGLE_TEMPO, URL_LEAK, URL_TYPED_SAVE, NO_PHASE, EA_NO_TRY, MIDI_CLEAN_FRESH, TAG_BPMKNOWN or PRESETS
 # builds a deliberately broken copy.
 juce_add_console_app(HSLINK_Tests PRODUCT_NAME "HSLINK_Tests")
 target_sources(HSLINK_Tests PRIVATE
-    tests/HslinkTests.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp
+    tests/HslinkTests.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp source/PromptHistory.cpp
     source/ExclusiveFile.cpp source/DeletedFolder.cpp source/TempoMeasure.cpp source/TakeStretch.cpp
     source/TakeEdit.cpp source/TakePeaks.cpp source/TakeEditorPanel.cpp source/WavTempoTag.cpp)
 target_include_directories(HSLINK_Tests PRIVATE source third_party)
@@ -145,6 +161,17 @@ target_include_directories(HSLINK_MidiMelodyTest PRIVATE source)
 target_compile_definitions(HSLINK_MidiMelodyTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX=1 WIN32_LEAN_AND_MEAN=1)
 target_link_libraries(HSLINK_MidiMelodyTest PRIVATE juce::juce_audio_basics juce::juce_audio_formats juce::juce_recommended_config_flags)
 
+# Console test for SPEC-4 slice 1, the prompt history store (no UI).
+# HSLINK_TEETH=PH_NODEDUP builds addCaption without the duplicate move (must fail).
+juce_add_console_app(HSLINK_PromptHistoryTest PRODUCT_NAME "HSLINK_PromptHistoryTest")
+target_sources(HSLINK_PromptHistoryTest PRIVATE tests/PromptHistoryTest.cpp source/PromptHistory.cpp)
+target_include_directories(HSLINK_PromptHistoryTest PRIVATE source)
+target_compile_definitions(HSLINK_PromptHistoryTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX=1 WIN32_LEAN_AND_MEAN=1)
+if(HSLINK_TEETH)
+    target_compile_definitions(HSLINK_PromptHistoryTest PRIVATE HSLINK_TEETH_${HSLINK_TEETH}=1)
+endif()
+target_link_libraries(HSLINK_PromptHistoryTest PRIVATE juce::juce_core juce::juce_recommended_config_flags)
+
 # Console test for the WAV tempo tag injector (acid + smpl chunks).
 juce_add_console_app(HSLINK_WavTagTest PRODUCT_NAME "HSLINK_WavTagTest")
 target_sources(HSLINK_WavTagTest PRIVATE tests/WavTempoTagTest.cpp source/WavTempoTag.cpp)
@@ -155,7 +182,7 @@ target_link_libraries(HSLINK_WavTagTest PRIVATE juce::juce_core juce::juce_recom
 # Console test for the CLAP state-load verdict (accept / reject, params unchanged on reject).
 juce_add_console_app(HSLINK_ClapVerdictTest PRODUCT_NAME "HSLINK_ClapVerdictTest")
 target_sources(HSLINK_ClapVerdictTest PRIVATE
-    tests/ClapVerdictTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp
+    tests/ClapVerdictTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp source/PromptHistory.cpp
     source/ExclusiveFile.cpp source/DeletedFolder.cpp source/TempoMeasure.cpp source/TakeStretch.cpp
     source/TakeEdit.cpp source/TakePeaks.cpp source/TakeEditorPanel.cpp source/WavTempoTag.cpp)
 target_include_directories(HSLINK_ClapVerdictTest PRIVATE source third_party)
@@ -169,7 +196,7 @@ target_link_libraries(HSLINK_ClapVerdictTest PRIVATE
 # Console test for prepareToPlay at a new rate on a live processor (44.1 -> 96 -> 48 kHz).
 juce_add_console_app(HSLINK_SampleRateChangeTest PRODUCT_NAME "HSLINK_SampleRateChangeTest")
 target_sources(HSLINK_SampleRateChangeTest PRIVATE
-    tests/SampleRateChangeTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp
+    tests/SampleRateChangeTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp source/PromptHistory.cpp
     source/ExclusiveFile.cpp source/DeletedFolder.cpp source/TempoMeasure.cpp source/TakeStretch.cpp
     source/TakeEdit.cpp source/TakePeaks.cpp source/TakeEditorPanel.cpp source/WavTempoTag.cpp)
 target_include_directories(HSLINK_SampleRateChangeTest PRIVATE source third_party)
@@ -183,7 +210,7 @@ target_link_libraries(HSLINK_SampleRateChangeTest PRIVATE
 # The take editor's export path end to end (requestTakeEdit, renderEditFile, tags, failures).
 juce_add_console_app(HSLINK_EditorExportTest PRODUCT_NAME "HSLINK_EditorExportTest")
 target_sources(HSLINK_EditorExportTest PRIVATE
-    tests/EditorExportTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp
+    tests/EditorExportTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp source/PromptHistory.cpp
     source/ExclusiveFile.cpp source/DeletedFolder.cpp source/TempoMeasure.cpp source/TakeStretch.cpp
     source/TakeEdit.cpp source/TakePeaks.cpp source/TakeEditorPanel.cpp source/WavTempoTag.cpp)
 target_include_directories(HSLINK_EditorExportTest PRIVATE source third_party)
@@ -194,10 +221,39 @@ target_link_libraries(HSLINK_EditorExportTest PRIVATE
     juce::juce_audio_utils juce::juce_audio_processors juce::juce_dsp
     juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
+# SPEC-4 slice 2: prompt history in the editor (tag chips, record on send, 1400x900 snapshot).
+juce_add_console_app(HSLINK_PromptUiTest PRODUCT_NAME "HSLINK_PromptUiTest")
+target_sources(HSLINK_PromptUiTest PRIVATE
+    tests/PromptUiTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp source/PromptHistory.cpp
+    source/ExclusiveFile.cpp source/DeletedFolder.cpp source/TempoMeasure.cpp source/TakeStretch.cpp
+    source/TakeEdit.cpp source/TakePeaks.cpp source/TakeEditorPanel.cpp source/WavTempoTag.cpp)
+target_include_directories(HSLINK_PromptUiTest PRIVATE source third_party tests)
+target_compile_definitions(HSLINK_PromptUiTest PRIVATE
+    JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 HSLINK_TEST_HOOKS=1
+    JucePlugin_Name="HOT-STEP LINK" JucePlugin_VersionString="${PROJECT_VERSION}" NOMINMAX=1 WIN32_LEAN_AND_MEAN=1)
+target_link_libraries(HSLINK_PromptUiTest PRIVATE
+    juce::juce_audio_utils juce::juce_audio_processors juce::juce_dsp
+    juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+# SPEC-7 slice 1: take editor A/B (untouched take vs edit) in EditorAudition.
+# Env HSLINK_COMPARE_MUTANT=1|2|3 injects the teeth faults at run time.
+juce_add_console_app(HSLINK_CompareOriginalTest PRODUCT_NAME "HSLINK_CompareOriginalTest")
+target_sources(HSLINK_CompareOriginalTest PRIVATE
+    tests/CompareOriginalTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp source/PromptHistory.cpp
+    source/ExclusiveFile.cpp source/DeletedFolder.cpp source/TempoMeasure.cpp source/TakeStretch.cpp
+    source/TakeEdit.cpp source/TakePeaks.cpp source/TakeEditorPanel.cpp source/WavTempoTag.cpp)
+target_include_directories(HSLINK_CompareOriginalTest PRIVATE source third_party tests)
+target_compile_definitions(HSLINK_CompareOriginalTest PRIVATE
+    JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 HSLINK_TEST_HOOKS=1
+    JucePlugin_Name="HOT-STEP LINK" JucePlugin_VersionString="${PROJECT_VERSION}" NOMINMAX=1 WIN32_LEAN_AND_MEAN=1)
+target_link_libraries(HSLINK_CompareOriginalTest PRIVATE
+    juce::juce_audio_utils juce::juce_audio_processors juce::juce_dsp
+    juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
 # The take editor panel Apply flow with callback fakes (options sent, reports, no host tempo).
 juce_add_console_app(HSLINK_TakeEditorFlowTest PRODUCT_NAME "HSLINK_TakeEditorFlowTest")
 target_sources(HSLINK_TakeEditorFlowTest PRIVATE
-    tests/TakeEditorFlowTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp
+    tests/TakeEditorFlowTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp source/PromptHistory.cpp
     source/ExclusiveFile.cpp source/DeletedFolder.cpp source/TempoMeasure.cpp source/TakeStretch.cpp
     source/TakeEdit.cpp source/TakePeaks.cpp source/TakeEditorPanel.cpp source/WavTempoTag.cpp)
 target_include_directories(HSLINK_TakeEditorFlowTest PRIVATE source third_party)
@@ -211,7 +267,7 @@ target_link_libraries(HSLINK_TakeEditorFlowTest PRIVATE
 # Console test for host bypass while a job is still sending its source upload.
 juce_add_console_app(HSLINK_BypassUploadTest PRODUCT_NAME "HSLINK_BypassUploadTest")
 target_sources(HSLINK_BypassUploadTest PRIVATE
-    tests/BypassUploadTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp
+    tests/BypassUploadTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp source/PromptHistory.cpp
     source/ExclusiveFile.cpp source/DeletedFolder.cpp source/TempoMeasure.cpp source/TakeStretch.cpp
     source/TakeEdit.cpp source/TakePeaks.cpp source/TakeEditorPanel.cpp source/WavTempoTag.cpp)
 target_include_directories(HSLINK_BypassUploadTest PRIVATE source third_party)
@@ -226,7 +282,7 @@ target_link_libraries(HSLINK_BypassUploadTest PRIVATE
 # Full host close span (editor delete to last plugin-owned thread exit) with an upload in flight.
 juce_add_console_app(HSLINK_CloseSpanTest PRODUCT_NAME "HSLINK_CloseSpanTest")
 target_sources(HSLINK_CloseSpanTest PRIVATE
-    tests/CloseSpanTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp
+    tests/CloseSpanTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/CollectionStore.cpp source/PromptHistory.cpp
     source/ExclusiveFile.cpp source/DeletedFolder.cpp source/TempoMeasure.cpp source/TakeStretch.cpp
     source/TakeEdit.cpp source/TakePeaks.cpp source/TakeEditorPanel.cpp source/WavTempoTag.cpp)
 target_include_directories(HSLINK_CloseSpanTest PRIVATE source third_party)

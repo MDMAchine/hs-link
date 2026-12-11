@@ -1,6 +1,13 @@
+// This file drives the test selectors (testMutant, the teeth switches). They exist only when
+// HSLINK_TEST_HOOKS is defined, as it is for every test target in CMakeLists.txt; refuse any
+// build without it rather than guard each of the many selector sites.
+#if ! defined (HSLINK_TEST_HOOKS)
+#error "HslinkTests.cpp needs HSLINK_TEST_HOOKS (test targets only, never the plugin)"
+#endif
 #ifndef HSLINK_STUB_DEFAULT_PATH
  #define HSLINK_STUB_DEFAULT_PATH "../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs"
 #endif
+#include <typeinfo>
 #include <limits>
 #include <stdexcept>
 #include <map>
@@ -11,7 +18,9 @@
 #include "TakeStretch.h"
 #include "FactoryPresets.h"
 #include "PluginEditor.h" // round 6 (N): the editor is constructed, never shown
+#include "TestSettingsRedirect.h" // the four user-path env redirects and the real-path guard
 #include "ExclusiveFile.h"
+#include "RollingTail.h"
 #include "DeletedFolder.h"
 #include "MidiExport.h"
 #include <thread>
@@ -54,13 +63,61 @@ void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
 namespace
 {
 int failures = 0;
+int stubSkips = 0; // stub-dependent groups that did not run (stub file missing): never a pass
 int checksRun = 0, guardsRun = 0; // every check() line; of those, the ones that went through guardCheck()
+
+// Stall watchdog (a 2026-12-06 full run hung for 30 minutes inside keyreveal and was only
+// stopped by the caller's time limit, with nothing in the log that said where). check()
+// stamps the time and the text of the last line; startStallWatchdog() runs a thread that
+// ends the process with exit code 4 and a STALL line when no check came for the limit.
+std::atomic<long long> gProgressMs { 0 };
+std::mutex gLastCheckLock;
+std::string gLastCheckText;
+constexpr int kStallExitCode = 4;
+long long stallNowMs()
+{
+    return (long long) std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 void check (bool ok, const char* what)
 {
     std::printf ("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
     ++checksRun;
     if (! ok) ++failures;
+    {
+        std::lock_guard<std::mutex> g (gLastCheckLock);
+        gLastCheckText = what != nullptr ? what : "";
+    }
+    gProgressMs.store (stallNowMs());
+}
+
+// secs 0 = off. Read from HSLINK_STALL_SECS by the caller; the default for a test run is 300 s,
+// far above the longest silent stretch of a normal full run (about 90 s in all).
+void startStallWatchdog (const std::string& groupName, int secs)
+{
+    if (secs <= 0)
+        return;
+    gProgressMs.store (stallNowMs());
+    std::thread ([groupName, secs]
+    {
+        for (;;)
+        {
+            std::this_thread::sleep_for (std::chrono::milliseconds (250));
+            const long long idle = stallNowMs() - gProgressMs.load();
+            if (idle < (long long) secs * 1000)
+                continue;
+            std::string last;
+            {
+                std::lock_guard<std::mutex> g (gLastCheckLock);
+                last = gLastCheckText;
+            }
+            std::printf ("STALL: group '%s', no check line for %lld s (limit %d s), %d checks run, %d failures so far. "
+                         "Last check line: '%s'. The test after it is the one that hung.\n",
+                         groupName.c_str(), idle / 1000, secs, checksRun, failures, last.c_str());
+            std::fflush (stdout);
+            std::_Exit (kStallExitCode);
+        }
+    }).detach();
 }
 
 // A regression guard: a check that also passed on the code before the change its group
@@ -228,7 +285,7 @@ void testDawWorkerLive()
     std::printf ("DAW worker live vs stub (port 3911)%s\n", teeth ? "  [TEETH: deadline disabled]" : "");
     if (! stub.existsAsFile())
     {
-        std::printf ("  [INFO] stub not found at %s, skipped\n", stub.getFullPathName().toRawUTF8());
+        ++stubSkips, std::printf ("  [SKIPPED] stub not found at %s, skipped\n", stub.getFullPathName().toRawUTF8());
         return;
     }
     const juce::String cmd = "node \"" + stub.getFullPathName() + "\" --ok --port 3911";
@@ -588,7 +645,7 @@ void testJobsLive (const juce::File& tmpDir)
     std::printf ("DAW jobs live vs stub (port 3912)\n");
     if (! stub.existsAsFile())
     {
-        std::printf ("  [INFO] stub not found, skipped\n");
+        ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped\n");
         return;
     }
     juce::ChildProcess server;
@@ -884,7 +941,7 @@ void testSourceCapture()
         "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
     if (! stub.existsAsFile())
     {
-        std::printf ("  [INFO] stub not found, live repaint skipped\n");
+        ++stubSkips, std::printf ("  [SKIPPED] stub not found, live repaint skipped\n");
         proc.setPlayHead (nullptr);
         return;
     }
@@ -1646,7 +1703,7 @@ void testShutdownSafety (const juce::File& tmpDir)
         server.kill();
     }
     else
-        std::printf ("  [INFO] stub not found, download tests skipped\n");
+        ++stubSkips, std::printf ("  [SKIPPED] stub not found, download tests skipped\n");
 
     // 3. Destroy during a big decode (FLAC, 600 s stereo).
     {
@@ -1689,7 +1746,7 @@ void testSlowSubmit (const juce::File& tmpDir)
     std::printf ("Slow submit%s\n", teeth ? "  [TEETH: short timeout everywhere]" : "");
     auto stub = juce::File (juce::SystemStats::getEnvironmentVariable (
         "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
-    if (! stub.existsAsFile()) { std::printf ("  [INFO] stub not found, skipped\n"); return; }
+    if (! stub.existsAsFile()) { ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped\n"); return; }
     juce::ChildProcess server;
     check (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3914", 0), "stub started");
     juce::Thread::sleep (500);
@@ -3141,7 +3198,7 @@ void testQueue (const juce::File& tmpDir)
     std::printf ("Generation queue vs stub (port 3916)%s\n", teeth ? "  [TEETH: NO_QUEUE]" : "");
     auto stub = juce::File (juce::SystemStats::getEnvironmentVariable (
         "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
-    if (! stub.existsAsFile()) { std::printf ("  [INFO] stub not found, skipped\n"); return; }
+    if (! stub.existsAsFile()) { ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped\n"); return; }
     juce::ChildProcess server;
     check (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3916", 0), "stub started");
 
@@ -3328,7 +3385,7 @@ void testSubmitRace (const juce::File& tmpDir)
     std::printf ("Submit window vs stub (port 3919)%s%c", teeth ? "  [TEETH: NO_SUBMIT_MARK]" : "", 10);
     auto stub = juce::File (juce::SystemStats::getEnvironmentVariable (
         "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
-    if (! stub.existsAsFile()) { std::printf ("  [INFO] stub not found, skipped%c", 10); return; }
+    if (! stub.existsAsFile()) { ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped%c", 10); return; }
     juce::ChildProcess server;
     check (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3919", 0), "stub started");
 
@@ -3493,7 +3550,7 @@ void testTakeStore (const juce::File& tmpDir)
     std::printf ("Take list outlives job cards vs stub (port 3917)%s%c", teeth ? "  [TEETH: NO_TAKE_STORE]" : "", 10);
     auto stub = juce::File (juce::SystemStats::getEnvironmentVariable (
         "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
-    if (! stub.existsAsFile()) { std::printf ("  [INFO] stub not found, skipped%c", 10); return; }
+    if (! stub.existsAsFile()) { ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped%c", 10); return; }
     juce::ChildProcess server;
     check (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3917", 0), "stub started");
 
@@ -3748,7 +3805,7 @@ void testAceModel (const juce::File& tmpDir)
     std::printf ("ACE model field vs stub (port 3915)\n");
     auto stub = juce::File (juce::SystemStats::getEnvironmentVariable (
         "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
-    if (! stub.existsAsFile()) { std::printf ("  [INFO] stub not found, skipped\n"); return; }
+    if (! stub.existsAsFile()) { ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped\n"); return; }
     juce::ChildProcess server;
     check (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3915", 0), "stub started");
     auto src = tmpDir.getChildFile ("acemodel_src.wav");
@@ -4684,6 +4741,224 @@ static void testCollection (const juce::File& tmp)
     CollectionStore::testNoRootGuard = false;
     const bool cleaned = dir.deleteRecursively(); // only the folder this test created
     check (cleaned && ! dir.exists(), "the test removed its own temp folder");
+}
+
+// SPEC-8: user tags on Collection items, searched with the text box. Group `colltags`, also in the
+// full run. Teeth (HSLINK_TEETH, set for the whole test): NO_TAG_SEARCH (filter ignores user tags),
+// NO_TAG_SAVE (the sidecar write drops them), TAG_PARSE_PLAIN (parse keeps case and duplicates),
+// TAG_RIGHT_AS_LEFT (a right click on a row acts as a left click).
+static void testCollectionTags (const juce::File& tmp)
+{
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    CollectionStore::testTagMutant = teethVar == "NO_TAG_SEARCH" ? 1 : teethVar == "NO_TAG_SAVE" ? 2
+                                   : teethVar == "TAG_PARSE_PLAIN" ? 3 : teethVar == "TAG_RIGHT_AS_LEFT" ? 4 : 0;
+    std::printf ("Collection user tags (SPEC-8), teeth: %s%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    const auto dir = tmp.getChildFile ("colltags_test");
+    dir.deleteRecursively();
+    const auto root = dir.getChildFile ("root");
+    dir.createDirectory();
+
+    // 1. parseUserTags, table.
+    {
+        const auto a = CollectionStore::parseUserTags ("Dub, DUB , dub");
+        const auto b = CollectionStore::parseUserTags ("#Rhythm; low end\nwarm   pad");
+        const auto c = CollectionStore::parseUserTags (" , ,; ,");
+        const auto d = CollectionStore::parseUserTags ("abcdefghijklmnopqrstuvwxyz0123456789, x");
+        juce::String many;
+        for (int i = 0; i < 15; ++i)
+            many << "t" << i << ",";
+        const auto e = CollectionStore::parseUserTags (many);
+        const auto round = CollectionStore::parseUserTags (CollectionStore::userTagsText (b));
+        std::printf ("  parse: 'Dub, DUB , dub' -> %d [%s]; '#Rhythm; low end\\nwarm   pad' -> %d [%s]; blanks -> %d; 38 chars -> %d chars; 15 tags -> %d (want 1 [dub]; 3 [rhythm|low end|warm pad]; 0; 24; 12); round trip equal %d%c",
+                     a.size(), a.joinIntoString ("|").toRawUTF8(), b.size(), b.joinIntoString ("|").toRawUTF8(), c.size(),
+                     d.size() > 0 ? d[0].length() : -1, e.size(), (int) (round == b), 10);
+        check (a.size() == 1 && a[0] == "dub", "parseUserTags: case and duplicates fold to one 'dub'");
+        check (b.size() == 3 && b[0] == "rhythm" && b[1] == "low end" && b[2] == "warm pad",
+               "parseUserTags: comma, semicolon and line break split; '#' dropped; inner spaces folded");
+        check (c.isEmpty(), "parseUserTags: blanks give no tags");
+        check (d.size() == 2 && d[0].length() == CollectionStore::kMaxTagLen && d[1] == "x", "parseUserTags: a tag is cut at 24 characters");
+        check (e.size() == CollectionStore::kMaxUserTags, "parseUserTags: at most 12 tags");
+        check (round == b, "userTagsText then parseUserTags gives the same list");
+    }
+
+    // 2. Store: four items, tags saved in the sidecar and read back.
+    CollectionStore store;
+    store.setRoot (root);
+    auto makeTake = [&dir] (const char* stem, const char* caption, const char* backend)
+    {
+        HslinkTakeEntry t;
+        const auto f = dir.getChildFile ("src").getChildFile (juce::String (stem) + ".wav");
+        f.getParentDirectory().createDirectory();
+        collWriteWav (f, 0.2);
+        t.stable = t.temp = f;
+        t.name = stem;
+        t.caption = caption;
+        t.backend = backend;
+        t.bpm = 100.0;
+        t.durationS = 0.2;
+        return t;
+    };
+    auto itemNamed = [&store] (const juce::String& name)
+    {
+        for (const auto& it : store.list())
+            if (it.name == name)
+                return it;
+        return CollectionItem();
+    };
+    const auto rA = store.add (makeTake ("kick_a", "Warm dub chords", "sa3"));
+    const auto rB = store.add (makeTake ("pad_b", "Glassy pad drone", "yue2"));
+    const auto rC = store.add (makeTake ("loop_c", "Rusty funk loop", "sa3"));
+    const auto rD = store.add (makeTake ("hit_d", "Plain hit", "ace"));
+    check (rA.ok && rB.ok && rC.ok && rD.ok, "four items added to the test store");
+    auto A = itemNamed ("kick_a"), B = itemNamed ("pad_b"), C = itemNamed ("loop_c"), D = itemNamed ("hit_d");
+    juce::String err;
+    const bool setA = store.setUserTags (A, CollectionStore::parseUserTags ("Tape Hiss, sidechain"), &err);
+    const bool setC = store.setUserTags (C, CollectionStore::parseUserTags ("SIDECHAIN"), &err);
+    A = itemNamed ("kick_a");
+    C = itemNamed ("loop_c");
+    B = itemNamed ("pad_b");
+    const auto sidecarText = [] (const CollectionItem& it) { return it.sidecar().loadFileAsString(); };
+    std::printf ("  saved: A tags [%s] (want 'tape hiss|sidechain'), C [%s] (want 'sidechain'), B %d tags (want 0); sidecar of A has user_tags %d (want 1), of B %d (want 0)%c",
+                 A.userTags.joinIntoString ("|").toRawUTF8(), C.userTags.joinIntoString ("|").toRawUTF8(), B.userTags.size(),
+                 (int) sidecarText (A).contains ("user_tags"), (int) sidecarText (B).contains ("user_tags"), 10);
+    check (setA && setC, "setUserTags returns true for two items");
+    check (A.userTags.size() == 2 && A.userTags[0] == "tape hiss" && A.userTags[1] == "sidechain" && C.userTags.size() == 1,
+           "the user tags are read back from the sidecar (list)");
+    check (B.userTags.isEmpty() && ! sidecarText (B).contains ("user_tags") && sidecarText (A).contains ("user_tags"),
+           "an untagged item has no user_tags key; a tagged one has");
+
+    // 3. filter: user tags are searched, case-insensitive, combined with the chips.
+    const auto all = store.list();
+    auto namesOf = [] (const std::vector<CollectionItem>& v)
+    {
+        juce::StringArray n;
+        for (const auto& it : v)
+            n.add (it.name);
+        n.sort (false);
+        return n.joinIntoString ("|");
+    };
+    CollectionQuery q;
+    q.text = "SIDECHAIN";
+    const auto byTag = namesOf (CollectionStore::filter (all, q));
+    q.text = "hiss";
+    const auto byPart = namesOf (CollectionStore::filter (all, q));
+    q.text = "pad_b";
+    const auto byName = namesOf (CollectionStore::filter (all, q));
+    q.text = "funk";
+    const auto byCaption = namesOf (CollectionStore::filter (all, q));
+    store.setStarred (C, true);
+    const auto allS = store.list();
+    q.text = "sidechain";
+    q.starredOnly = true;
+    const auto withStar = namesOf (CollectionStore::filter (allS, q));
+    q.starredOnly = false;
+    q.backend = "yue2";
+    const auto withBackend = namesOf (CollectionStore::filter (allS, q));
+    std::printf ("  filter: 'SIDECHAIN' -> [%s] (want kick_a|loop_c); 'hiss' -> [%s] (want kick_a); name 'pad_b' -> [%s]; caption 'funk' -> [%s]; + starred -> [%s] (want loop_c); + yue2 chip -> [%s] (want none)%c",
+                 byTag.toRawUTF8(), byPart.toRawUTF8(), byName.toRawUTF8(), byCaption.toRawUTF8(), withStar.toRawUTF8(), withBackend.toRawUTF8(), 10);
+    check (byTag == "kick_a|loop_c", "filter: 'SIDECHAIN' finds the two items with that user tag, any case");
+    check (byPart == "kick_a", "filter: a part of a tag ('hiss') finds the item");
+    check (byName == "pad_b" && byCaption == "loop_c", "filter: name and caption search still work");
+    check (withStar == "loop_c", "filter: tag search combined with the starred chip");
+    check (withBackend.isEmpty(), "filter: tag search combined with the YuE2 chip finds nothing (the tagged items are SA3)");
+
+    // 4. rename and star keep the user tags; clearing removes the key; a bad sidecar is left alone.
+    store.rename (A, "Renamed A");
+    store.setStarred (itemNamed ("Renamed A"), true);
+    const auto keep = itemNamed ("Renamed A");
+    check (keep.userTags.size() == 2 && keep.starred, "rename and star keep the user tags");
+    const bool cleared = store.setUserTags (keep, {}, &err);
+    const auto afterClear = itemNamed ("Renamed A");
+    q = {};
+    q.text = "hiss";
+    check (cleared && afterClear.userTags.isEmpty() && ! sidecarText (afterClear).contains ("user_tags")
+               && CollectionStore::filter (store.list(), q).empty(),
+           "an empty list clears the tags: no key in the sidecar, the search no longer finds it");
+    const auto badBefore = D.sidecar().loadFileAsString();
+    D.sidecar().replaceWithText ("{ not json");
+    juce::String badErr;
+    const bool badOk = store.setUserTags (D, { "x" }, &badErr);
+    const bool badKept = D.sidecar().loadFileAsString() == "{ not json";
+    D.sidecar().replaceWithText (badBefore);
+    CollectionItem outside;
+    outside.wav = dir.getChildFile ("src").getChildFile ("kick_a.wav");
+    juce::String outErr;
+    const bool outOk = store.setUserTags (outside, { "x" }, &outErr);
+    std::printf ("  edge: unreadable sidecar -> ok %d (want 0) kept %d (want 1) error '%s'; item outside the root -> ok %d (want 0) error '%s'%c",
+                 (int) badOk, (int) badKept, badErr.toRawUTF8(), (int) outOk, outErr.toRawUTF8(), 10);
+    check (! badOk && badKept && ! outOk, "setUserTags refuses an unreadable sidecar (left as it was) and an item outside the root");
+
+    // 5. The row and the panel.
+    {
+        CollectionItem it = itemNamed ("loop_c");
+        const auto tip = CollectionRow::tooltipFor (it);
+        CollectionRow row (it);
+        row.setSize (300, CollectionRow::kRowH);
+        int selects = 0, edits = 0;
+        juce::File editedWav;
+        row.onSelect = [&] (const CollectionItem&) { ++selects; };
+        row.onEditTags = [&] (const CollectionItem& i) { ++edits; editedWav = i.wav; };
+        auto mev = [&row] (juce::ModifierKeys mods)
+        {
+            const auto t = juce::Time::getCurrentTime();
+            const juce::Point<float> pos (40.0f, 12.0f);
+            return juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(), pos, mods, juce::MouseInputSource::defaultPressure,
+                                     juce::MouseInputSource::defaultOrientation, juce::MouseInputSource::defaultRotation, juce::MouseInputSource::defaultTiltX,
+                                     juce::MouseInputSource::defaultTiltY, &row, &row, t, pos, t, 1, false);
+        };
+        const auto right = mev (juce::ModifierKeys (juce::ModifierKeys::rightButtonModifier));
+        row.mouseDown (right);
+        row.mouseUp (right);
+        const int editsAfterRight = edits, selectsAfterRight = selects;
+        const auto left = mev (juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier));
+        row.mouseDown (left);
+        row.mouseUp (left);
+        std::printf ("  row: tooltip '%s'; right click: edits %d (want 1) selects %d (want 0) on %s; then left click: edits %d (want 1) selects %d (want 1)%c",
+                     tip.replace ("\n", " | ").toRawUTF8(), editsAfterRight, selectsAfterRight, editedWav.getFileName().toRawUTF8(), edits, selects, 10);
+        check (tip.contains ("Tags: sidechain") && tip.contains ("Right-click to edit tags") && tip.contains ("Rusty funk loop"),
+               "the row tooltip shows the caption, the user tags and the right-click hint");
+        check (editsAfterRight == 1 && selectsAfterRight == 0 && editedWav == it.wav, "a right click on a row opens the tag box for that item and does not select it");
+        check (edits == 1 && selects == 1, "a left click still selects and does not open the tag box");
+
+        CollectionPanel panel;
+        panel.setSize (900, 190);
+        panel.setItems (store.list());
+        CollectionChips ch;
+        ch.search = "SIDECHAIN";
+        panel.setChips (ch);
+        const int tagged = panel.getNumRows();
+        ch.search = "";
+        panel.setChips (ch);
+        const int everything = panel.getNumRows();
+        std::printf ("  panel: search 'SIDECHAIN' shows %d rows (want 1: the other tagged item was cleared above), empty search shows %d (want 4)%c",
+                     tagged, everything, 10);
+        check (tagged == 1 && everything == 4, "the panel search box filters its rows by user tag (1 of 4), and an empty search shows all 4");
+    }
+
+    // 6. Processor and editor: the OK button path, the note, and the list the panel is fed from.
+    {
+        HotStepLinkProcessor p;
+        p.setStableRoot (dir.getChildFile ("stable"));
+        p.setCollectionRoot (root);
+        p.refreshCollection();
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        auto target = itemNamed ("pad_b");
+        ed->applyCollectionTagsForTest (target, "  Glass,  PAD , #glass ");
+        const auto note = ed->collectionNoteForTest();
+        bool found = false;
+        for (const auto& it : p.getCollection())
+            if (it.name == "pad_b")
+                found = it.userTags.size() == 2 && it.userTags[0] == "glass" && it.userTags[1] == "pad";
+        std::printf ("  editor: note '%s' (want 'Tags for pad_b: glass, pad'); processor list has the cleaned tags %d (want 1)%c",
+                     note.toRawUTF8(), (int) found, 10);
+        check (note == "Tags for pad_b: glass, pad" && found, "the editor's OK path saves the cleaned tags through the processor and says so");
+        ed->applyCollectionTagsForTest (target, "");
+        check (ed->collectionNoteForTest() == "Tags cleared for pad_b", "an empty box clears the tags and says so");
+    }
+
+    CollectionStore::testTagMutant = 0;
+    const bool cleaned = dir.deleteRecursively(); // only the folder this test created
+    check (cleaned && ! dir.exists(), "the colltags test removed its own temp folder");
 }
 
 // Takes whose lasting copy fails (R1 / R2). No server, no editor. Everything lives in
@@ -6137,7 +6412,7 @@ void testTakeIdentity (const juce::File& tmp)
             "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
         juce::ChildProcess server;
         if (! stub.existsAsFile())
-            std::printf ("  [INFO] stub not found, T-D download checks skipped%c", 10);
+            ++stubSkips, std::printf ("  [SKIPPED] stub not found, T-D download checks skipped%c", 10);
         else if (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3921", 0))
         {
             {
@@ -6619,7 +6894,7 @@ void testTakeFinalise (const juce::File& tmp)
             "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
         juce::ChildProcess server;
         if (! stub.existsAsFile())
-            std::printf ("  Y1-E [INFO] stub not found, skipped%c", 10);
+            ++stubSkips, std::printf ("  Y1-E [SKIPPED] stub not found, skipped%c", 10);
         else if (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3923", 0))
         {
             const auto goodRoot = tmp.getChildFile ("y1_e_stable");
@@ -7573,6 +7848,60 @@ void testSessionLockAndParts (const juce::File& tmp)
         check (hslAudioSize (pre) == 20044 && r1bFill (pre) == 0x5f, "P5 [informational]: a lasting file that existed before the rescue keeps its bytes");
     }
 
+    // P6. W3 recheck (KNOWN_ISSUES "Recovered takes may appear as duplicates"). A legacy folder
+    // (no owner.lock) is recovered by one instance, then looked at by a later one.
+    {
+        const auto good = useRoots ("p6");
+        const auto d = deadFolder ("p6legacy");
+        d.getChildFile (Lock::fileName()).deleteFile(); // earlier builds made no owner.lock
+        const juce::String n1 ("old_song_auto_t1_120bpm.wav"), n2 ("old_song_auto_t2_120bpm.wav");
+        r1bWriteWav (d.getChildFile (n1), 48000, 0x63);
+        r1bWriteWav (d.getChildFile (n2), 60000, 0x64);
+        const auto old = juce::Time::getCurrentTime() - juce::RelativeTime::hours (30);
+        ageFolder (d, old);
+        const auto rec = good.getChildFile ("recovered_" + d.getFileName());
+        auto countRec = [&] { return rec.isDirectory() ? rec.findChildFiles (juce::File::findFiles, false, "*.wav").size() : 0; };
+        auto logLines = [&] { juce::StringArray l; l.addLines (d.getChildFile (logName).loadFileAsString()); l.removeEmptyStrings(); return l.size(); };
+        auto pass = [&] (const char* what)
+        {
+            auto p = std::make_unique<HotStepLinkProcessor>();
+            waitUntil ([&] { return p->rescuePasses.load() > 0; }, 10.0);
+            const int copied = recoverDeadFolders (*p);
+            p.reset();
+            std::printf ("  P6 %s: copied this pass=%d, wav files in recovered_<session>=%d, saved.log lines=%d, folder exists=%d: %s%c", what,
+                         copied, countRec(), logLines(), (int) d.exists(), r1bList (rec).joinIntoString (", ").toRawUTF8(), 10);
+            ageFolder (d, old);
+        };
+        pass ("first instance");
+        const int c1 = countRec();
+        pass ("second instance, saved.log intact");
+        const int c2 = countRec();
+        // The first instance removed the folder once saved.log proved both takes. Put the same two files back,
+        // with no saved.log, as a folder that an older build kept and never logged would look.
+        auto remake = [&]
+        {
+            d.createDirectory();
+            d.getChildFile (logName).deleteFile(); // no saved.log from an earlier pass
+            r1bWriteWav (d.getChildFile (n1), 48000, 0x63);
+            r1bWriteWav (d.getChildFile (n2), 60000, 0x64);
+            ageFolder (d, old);
+        };
+        remake();
+        pass ("third instance, same files back, no saved.log");
+        const int c3 = countRec();
+        // A copy that an older build made under the same name with other bytes (one byte longer).
+        const auto other = rec.getChildFile (n1);
+        const char extra = 0;
+        other.appendData (&extra, 1);
+        remake();
+        pass ("fourth instance, same files back, no saved.log, the older copy has other bytes");
+        const int c4 = countRec();
+        check (c1 == 2, "P6 [informational]: the first instance recovers both takes (2 files)");
+        check (c2 == 2, "P6: a second instance with saved.log intact copies nothing more (still 2 files)");
+        check (c3 == 2, "P6: same files back with no saved.log, the same-name same-size copy is recognised (still 2 files)");
+        check (c4 == 3, "P6: same files back with no saved.log and an older copy of other bytes: the take is kept as a second file under a _2 name (3 files); a file is never replaced, so a differing copy counts as another take");
+    }
+
     // L5. The lock file cannot be created.
     {
         useRoots ("l5");
@@ -7736,7 +8065,7 @@ void testSessionLockAndParts (const juce::File& tmp)
             "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
         juce::ChildProcess server;
         if (! stub.existsAsFile())
-            std::printf ("  G6 / G7-A3 [INFO] stub not found, skipped%c", 10);
+            ++stubSkips, std::printf ("  G6 / G7-A3 [SKIPPED] stub not found, skipped%c", 10);
         else if (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3926", 0))
         {
             // G6. The exit is signalled right after a complete download, while the plugin closes.
@@ -8154,7 +8483,7 @@ void testLegacyAndZeroByte (const juce::File& tmp)
             "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
         juce::ChildProcess server;
         if (! stub.existsAsFile())
-            std::printf ("  B2-d [INFO] stub not found, skipped%c", 10);
+            ++stubSkips, std::printf ("  B2-d [SKIPPED] stub not found, skipped%c", 10);
         else if (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3928", 0))
         {
             useRoots ("b2d");
@@ -9186,7 +9515,7 @@ void testSaverOwnsCopies (const juce::File& tmp)
             "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
         juce::ChildProcess server;
         if (! stub.existsAsFile())
-            std::printf ("  C3 (ii) [INFO] stub not found, skipped%c", 10);
+            ++stubSkips, std::printf ("  C3 (ii) [SKIPPED] stub not found, skipped%c", 10);
         else if (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3929", 0))
         {
             useRoots ("c3ii");
@@ -9833,9 +10162,11 @@ static void testIgnoredSettings()
     {
         const auto m = R::ignoredFieldsForBackend (id);
         std::printf ("  mask('%s') = 0x%x%c", id, (unsigned) m, 10);
-        const bool want = juce::String (id) == "minimax-m3" ? (m == (juce::uint32) R::ignDuration) : (m == 0);
-        check (want, (juce::String ("ignoredFieldsForBackend '") + id + "' is "
-                      + (juce::String (id) == "minimax-m3" ? "Duration only" : "0")).toRawUTF8());
+        const juce::String sid (id);
+        const juce::uint32 wantMask = (sid == "minimax-m3" ? (juce::uint32) R::ignDuration : 0u)
+                                    | ((sid == "sa3" || sid == "yue2") ? (juce::uint32) R::ignNegative : 0u);
+        check (m == wantMask, (juce::String ("ignoredFieldsForBackend '") + id + "' is 0x"
+                      + juce::String::toHexString ((int) wantMask)).toRawUTF8());
     }
     const auto n1 = R::ignoredFieldsNote (R::ignDuration, "minimax-m3");
     const auto n0 = R::ignoredFieldsNote (0, "minimax-m3");
@@ -9895,6 +10226,377 @@ static void testIgnoredSettings()
     };
     editorCase ("minimax-m3");
     editorCase ("sa3");
+
+    // Round 1 (manager ruling a): the status capabilities block drives the grey-out; the hand
+    // table is only the fallback. HSLINK_TEETH=IGN_NO_CAPS restores the abc83a3 behaviour.
+    if (const char* t = std::getenv ("HSLINK_TEETH"); t != nullptr && juce::String (t) == "IGN_NO_CAPS")
+        R::testIgnoreCapabilities = true;
+    auto capsCase = [] (const juce::String& id, const char* json, bool wantDurOff, bool wantFromCaps)
+    {
+        DawStatus st;
+        const bool ok = DawWorker::parseStatus (json, st);
+        HotStepLinkProcessor p;
+        int idx = -1;
+        for (int i = 0; i < 64; ++i)
+            if (HotStepLinkProcessor::backendIdForIndex (i) == id) { idx = i; break; }
+        auto* bp = p.apvts.getParameter ("backend");
+        if (idx < 0 || bp == nullptr) { check (false, "caps: backend index found"); return; }
+        bp->setValueNotifyingHost (bp->convertTo0to1 ((float) idx));
+        p.daw.setStatusForTest (st);
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        auto* s = ignFindSliderFor (*ed, p.apvts.getParameter ("duration"));
+        const int en = s != nullptr ? (s->isEnabled() ? 1 : 0) : -1;
+        const bool fromCaps = ed->ignoredStateFromCapabilities (R::ignDuration);
+        std::printf ("  caps %s: parsed=%d capsKnown=%d capsBackend='%s' covered=0x%x ignored=0x%x"
+                     " -> duration enabled=%d source=%s%c", id.toRawUTF8(), ok ? 1 : 0, st.capsKnown ? 1 : 0,
+                     st.capsBackend.toRawUTF8(), (unsigned) st.capsCovered, (unsigned) st.capsIgnored, en,
+                     fromCaps ? "capabilities" : "fallback", 10);
+        check (s != nullptr && en == (wantDurOff ? 0 : 1),
+               ("caps " + id + " duration " + (wantDurOff ? "greyed" : "enabled")).toRawUTF8());
+        check (fromCaps == wantFromCaps,
+               ("caps " + id + " duration state from " + (wantFromCaps ? "capabilities" : "fallback")).toRawUTF8());
+    };
+    // SA3 drops duration in this fake block: hand table says honoured, so only the block greys it.
+    capsCase ("sa3", R"({"loaded_model":"m","capabilities":{"backend":"sa3","up":true,
+        "core":{"duration":{"max":190,"auto":false,"editable":false},"bpm":false,"keyscale":false,"seed":true}}})", true, true);
+    // MiniMax block says duration editable: the block wins over the hand table.
+    capsCase ("minimax-m3", R"({"loaded_model":"m","capabilities":{"backend":"minimax-m3","up":true,
+        "core":{"duration":{"max":240,"auto":true,"editable":true},"bpm":false,"keyscale":false,"seed":true}}})", false, true);
+    // No block (older engine): hand table fallback greys MiniMax duration.
+    capsCase ("minimax-m3", R"({"loaded_model":"m"})", true, false);
+    // Block for another backend: fallback for the selected one.
+    capsCase ("sa3", R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,
+        "core":{"duration":{"max":600,"auto":false,"editable":false},"bpm":true,"keyscale":true,"seed":true}}})", false, false);
+    R::testIgnoreCapabilities = false;
+
+    // Fix round: a placeholder block with up:false (engine probe failed) must not grey BPM, Key
+    // or Seed. HSLINK_TEETH=CAPS_IGNORE_UP restores the 99d7c92 behaviour (block trusted).
+    if (const char* t = std::getenv ("HSLINK_TEETH"); t != nullptr && juce::String (t) == "CAPS_IGNORE_UP")
+        R::testCapsIgnoreUp = true;
+    {
+        DawStatus st;
+        const bool ok = DawWorker::parseStatus (R"({"loaded_model":"m","capabilities":{"backend":"ace","up":false,
+            "core":{"duration":{"max":600,"auto":false},"bpm":false,"keyscale":false,"seed":false}}})", st);
+        juce::uint32 fromCaps = 0;
+        const auto mask = R::resolveIgnoredFields ("ace", st, fromCaps);
+        const auto hand = R::ignoredFieldsForBackend ("ace");
+        auto en = [&] (juce::uint32 bit) { return (mask & bit) == 0 ? 1 : 0; };
+        auto src = [&] (juce::uint32 bit) { return (fromCaps & bit) != 0 ? "capabilities" : "fallback"; };
+        std::printf ("  caps up:false ace: parsed=%d capsKnown=%d mask=0x%x hand=0x%x fromCaps=0x%x"
+                     " -> BPM enabled=%d (%s) Key enabled=%d (%s) Seed enabled=%d (%s)%c",
+                     ok ? 1 : 0, st.capsKnown ? 1 : 0, (unsigned) mask, (unsigned) hand, (unsigned) fromCaps,
+                     en (R::ignBpm), src (R::ignBpm), en (R::ignKey), src (R::ignKey), en (R::ignSeed), src (R::ignSeed), 10);
+        check (ok && ! st.capsKnown, "caps up:false treated as no block");
+        check (en (R::ignBpm) == 1 && en (R::ignKey) == 1 && en (R::ignSeed) == 1, "caps up:false keeps BPM, Key, Seed enabled");
+        check (mask == hand && fromCaps == 0, "caps up:false source is fallback (hand table)");
+    }
+    R::testCapsIgnoreUp = false;
+
+    // Round 3: "Avoid" (negative prompt). HSLINK_TEETH=NEG_OFF = pre-round-3 (no field, no caps
+    // flag); HSLINK_TEETH=CAPS_UP_REQUIRED = a block without `up` read as down.
+    const char* teethEnv = std::getenv ("HSLINK_TEETH");
+    const juce::String teeth (teethEnv != nullptr ? teethEnv : "");
+    R::testNoNegative = teeth == "NEG_OFF";
+    R::testCapsUpRequired = teeth == "CAPS_UP_REQUIRED";
+    {
+        R a; a.caption = "x"; a.negative = "drums, vocals";
+        R b; b.caption = "x"; b.negative = "   ";
+        const auto ja = a.toJson(), jb = b.toJson();
+        const auto va = juce::JSON::parse (ja), vb = juce::JSON::parse (jb);
+        std::printf ("  neg json set: '%s'%c  neg json empty: '%s'%c", ja.toRawUTF8(), 10, jb.toRawUTF8(), 10);
+        check (va["negative"].toString() == "drums, vocals", "toJson sends negative when set");
+        check (! vb.getDynamicObject()->hasProperty ("negative"), "toJson omits negative when empty");
+    }
+    auto negCase = [] (const char* json, bool wantEnabled)
+    {
+        DawStatus st;
+        const bool ok = DawWorker::parseStatus (json, st);
+        HotStepLinkProcessor p;
+        int idx = -1;
+        for (int i = 0; i < 64; ++i)
+            if (HotStepLinkProcessor::backendIdForIndex (i) == "ace") { idx = i; break; }
+        auto* bp = p.apvts.getParameter ("backend");
+        if (idx < 0 || bp == nullptr) { check (false, "neg: backend index found"); return; }
+        bp->setValueNotifyingHost (bp->convertTo0to1 ((float) idx));
+        p.daw.setStatusForTest (st);
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        const bool en = ed->negativeEnabledForTest();
+        const bool fromCaps = ed->ignoredStateFromCapabilities (R::ignNegative);
+        std::printf ("  neg ace: parsed=%d covered=0x%x ignored=0x%x -> Avoid enabled=%d source=%s tip='%s'%c", ok ? 1 : 0,
+                     (unsigned) st.capsCovered, (unsigned) st.capsIgnored, en ? 1 : 0, fromCaps ? "capabilities" : "fallback",
+                     ed->negativeTooltipForTest().toRawUTF8(), 10);
+        check (en == wantEnabled, (juce::String ("neg ace Avoid ") + (wantEnabled ? "enabled" : "greyed")).toRawUTF8());
+        check (fromCaps, "neg ace Avoid state from capabilities");
+    };
+    negCase (R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,
+        "core":{"duration":{"max":600,"auto":false},"bpm":true,"keyscale":true,"negativePrompt":false,"seed":true}}})", false);
+    negCase (R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,
+        "core":{"duration":{"max":600,"auto":false},"bpm":true,"keyscale":true,"negativePrompt":true,"seed":true}}})", true);
+    {
+        DawStatus st;
+        const bool ok = DawWorker::parseStatus (R"({"loaded_model":"m","capabilities":{"backend":"ace",
+            "core":{"duration":{"max":600,"auto":false},"bpm":false,"keyscale":true,"seed":true}}})", st);
+        juce::uint32 fromCaps = 0;
+        const auto mask = R::resolveIgnoredFields ("ace", st, fromCaps);
+        std::printf ("  caps no-up ace: parsed=%d capsKnown=%d mask=0x%x fromCaps=0x%x -> BPM enabled=%d%c",
+                     ok ? 1 : 0, st.capsKnown ? 1 : 0, (unsigned) mask, (unsigned) fromCaps, (mask & R::ignBpm) == 0 ? 1 : 0, 10);
+        check (st.capsKnown, "caps without up key is a known block");
+        check ((mask & R::ignBpm) != 0 && (fromCaps & R::ignBpm) != 0, "caps without up key, bpm:false greys BPM from capabilities");
+    }
+    R::testNoNegative = false;
+    R::testCapsUpRequired = false;
+}
+
+// Avoid fix round: A/B slots and presets carry Avoid, an old preset with no Avoid loads empty,
+// and a greyed Avoid is not sent. HSLINK_TEETH=AVOID_SETTINGS_OFF / AVOID_SEND_GREYED = c175663.
+static void testAvoidSettingsAndSend()
+{
+    using R = DawJobRequest;
+    const char* teethEnv = std::getenv ("HSLINK_TEETH");
+    const juce::String teeth (teethEnv != nullptr ? teethEnv : "");
+    R::testSettingsNoNegative = teeth == "AVOID_SETTINGS_OFF";
+    R::testSendGreyedNegative = teeth == "AVOID_SEND_GREYED";
+    using P = HotStepLinkProcessor;
+    {
+        P::GenSettings g; g.caption = "c"; g.negative = "no drums";
+        const auto r = P::GenSettings::fromTree (g.toTree ("S"));
+        std::printf ("  avoid tree round trip: '%s'%c", r.negative.toRawUTF8(), 10);
+        check (r.negative == "no drums", "GenSettings tree round trip keeps Avoid");
+    }
+    {
+        P p;
+        p.setNegative ("A avoid");
+        p.selectSlot (1);
+        p.setNegative ("B avoid");
+        p.selectSlot (0);
+        const auto a = p.getNegative();
+        p.selectSlot (1);
+        const auto b = p.getNegative();
+        std::printf ("  avoid A/B: A='%s' B='%s'%c", a.toRawUTF8(), b.toRawUTF8(), 10);
+        check (a == "A avoid" && b == "B avoid", "A/B slots keep their own Avoid");
+    }
+    const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                         .getChildFile ("hslink_avoid_test_" + juce::String ((int) GetCurrentProcessId()) + "_" + juce::String (juce::Time::currentTimeMillis())).getChildFile ("Presets");
+    dir.getParentDirectory().deleteRecursively();
+    {
+        P p;
+        p.setPresetFolder (dir);
+        p.setNegative ("no vocals");
+        const bool saved = p.savePreset ("AvoidP");
+        p.setNegative ("other");
+        const bool loaded = p.loadPreset ("AvoidP");
+        std::printf ("  avoid preset: saved=%d loaded=%d Avoid='%s'%c", (int) saved, (int) loaded, p.getNegative().toRawUTF8(), 10);
+        check (saved && loaded && p.getNegative() == "no vocals", "preset save/load keeps Avoid");
+        // Old preset: written without the negative property.
+        P::GenSettings g; g.caption = "old";
+        auto t = g.toTree ("hslinkPreset");
+        t.removeProperty ("negative", nullptr);
+        dir.createDirectory();
+        const bool wrote = dir.getChildFile ("OldP.xml").replaceWithText (t.createXml()->toString());
+        p.setNegative ("stale text");
+        const bool loadedOld = p.loadPreset ("OldP");
+        std::printf ("  old preset: wrote=%d loaded=%d Avoid='%s'%c", (int) wrote, (int) loadedOld, p.getNegative().toRawUTF8(), 10);
+        check (wrote && loadedOld && p.getNegative().isEmpty(), "old preset without Avoid loads empty Avoid");
+    }
+    dir.getParentDirectory().deleteRecursively();
+    auto sendCase = [] (const char* backendId, const char* statusJson, bool wantSent)
+    {
+        P p;
+        int idx = -1;
+        for (int i = 0; i < 64; ++i)
+            if (P::backendIdForIndex (i) == backendId) { idx = i; break; }
+        auto* bp = p.apvts.getParameter ("backend");
+        if (idx < 0 || bp == nullptr) { check (false, "avoid send: backend index found"); return; }
+        bp->setValueNotifyingHost (bp->convertTo0to1 ((float) idx));
+        if (statusJson != nullptr)
+        {
+            DawStatus st;
+            DawWorker::parseStatus (statusJson, st);
+            p.daw.setStatusForTest (st);
+        }
+        p.setNegative ("no drums");
+        const auto js = p.makeRequest ("x").toJson();
+        const auto v = juce::JSON::parse (js);
+        const bool has = v.getDynamicObject() != nullptr && v.getDynamicObject()->hasProperty ("negative");
+        std::printf ("  avoid send %s caps=%s: negative key present=%d%c", backendId, statusJson != nullptr ? "yes" : "no", has ? 1 : 0, 10);
+        check (has == wantSent, (juce::String ("avoid send ") + backendId + (wantSent ? " sent" : " omitted when greyed")).toRawUTF8());
+    };
+    sendCase ("yue2", nullptr, false); // hand-table fallback greys it
+    sendCase ("ace", R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,
+        "core":{"duration":{"max":600,"auto":false},"bpm":true,"keyscale":true,"negativePrompt":false,"seed":true}}})", false);
+    sendCase ("ace", R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,
+        "core":{"duration":{"max":600,"auto":false},"bpm":true,"keyscale":true,"negativePrompt":true,"seed":true}}})", true);
+    R::testSettingsNoNegative = false;
+    R::testSendGreyedNegative = false;
+}
+
+// Bars: a bar count sets duration_s from BPM (4/4) client-side, greys with BPM or Duration
+// ignored, and A/B and presets carry it. HSLINK_TEETH=BARS_OFF = ff55160 behaviour.
+// Audit gap 5: Bars "match host loop". Pure conversion plus the editor button state.
+// Teeth: HSLINK_TEETH=MATCHLOOP_STUB makes barsForHostLoop the unfixed stub (always 0).
+static void testMatchHostLoop()
+{
+    using R = DawJobRequest;
+    const char* teethEnv = std::getenv ("HSLINK_TEETH");
+    R::testMatchLoopStub = juce::String (teethEnv != nullptr ? teethEnv : "") == "MATCHLOOP_STUB";
+    std::printf ("match host loop (audit gap 5)%s%c", R::testMatchLoopStub ? " [TEETH stub]" : "", 10);
+    struct Case { const char* name; bool has; double a, b; int num, den, want; };
+    const Case cases[] = {
+        { "4/4 120bpm 8-bar loop (32 qn)", true, 16.0, 48.0, 4, 4, 8 },
+        { "6/8 4-bar loop (12 qn)",        true, 0.0, 12.0, 6, 8, 4 },
+        { "3/4 5-bar loop (15 qn)",        true, 3.0, 18.0, 3, 4, 5 },
+        { "3/4 rounds 4.6 bars -> 5",      true, 0.0, 13.8, 3, 4, 5 },
+        { "bad meter 0/0 -> 4/4, 2 bars",  true, 0.0, 8.0, 0, 0, 2 },
+        { "huge loop clamps to kMaxBars",  true, 0.0, 4.0 * 1000.0, 4, 4, R::kMaxBars },
+        { "tiny loop clamps up to 1",      true, 0.0, 0.5, 4, 4, 1 },
+        { "no loop -> 0 (disabled)",       false, 0.0, 32.0, 4, 4, 0 },
+        { "empty loop -> 0 (disabled)",    true, 8.0, 8.0, 4, 4, 0 },
+    };
+    for (const auto& c : cases)
+    {
+        const int got = R::barsForHostLoop (c.has, c.a, c.b, c.num, c.den);
+        std::printf ("  %s: got=%d want=%d%c", c.name, got, c.want, 10);
+        check (got == c.want, (juce::String ("match loop: ") + c.name).toRawUTF8());
+    }
+    {
+        // Editor: enabled with a host loop, click sets Bars; disabled with a reason without one.
+        HotStepLinkProcessor p;
+        auto& hs = p.hostSync;
+        hs.hostSyncActive.store (true); hs.loopKnown.store (true); hs.isLooping.store (true);
+        hs.bpm.store (120.0); hs.bpmKnown.store (true);
+        hs.timeSigNum.store (4); hs.timeSigDen.store (4);
+        hs.loopStartPpq.store (16.0); hs.loopEndPpq.store (48.0);
+        p.setBars (0);
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        ed->clickMatchLoopForTest();
+        std::printf ("  editor looping: enabled=%d bars after click=%d tip='%s'%c", ed->matchLoopEnabledForTest() ? 1 : 0,
+                     p.getBars(), ed->matchLoopTooltipForTest().toRawUTF8(), 10);
+        check (ed->matchLoopEnabledForTest() && p.getBars() == 8, "match loop: click sets Bars 8 from an 8-bar loop");
+        hs.isLooping.store (false);
+        ed->clickMatchLoopForTest();
+        std::printf ("  editor not looping: enabled=%d tip='%s'%c", ed->matchLoopEnabledForTest() ? 1 : 0,
+                     ed->matchLoopTooltipForTest().toRawUTF8(), 10);
+        check (! ed->matchLoopEnabledForTest() && ed->matchLoopTooltipForTest().contains ("looping"), "match loop: disabled with reason when not looping");
+        hs.isLooping.store (true); hs.loopKnown.store (false);
+        ed->clickMatchLoopForTest();
+        std::printf ("  editor no loop points: enabled=%d tip='%s'%c", ed->matchLoopEnabledForTest() ? 1 : 0,
+                     ed->matchLoopTooltipForTest().toRawUTF8(), 10);
+        check (! ed->matchLoopEnabledForTest() && ed->matchLoopTooltipForTest().contains ("no loop"), "match loop: disabled with reason without loop points");
+    }
+    R::testMatchLoopStub = false;
+}
+
+static void testBarsSetting()
+{
+    using R = DawJobRequest;
+    using P = HotStepLinkProcessor;
+    const char* teethEnv = std::getenv ("HSLINK_TEETH");
+    R::testNoBars = juce::String (teethEnv != nullptr ? teethEnv : "") == "BARS_OFF";
+    const char* capsOk = R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,
+        "core":{"duration":{"max":600,"auto":false,"editable":true},"bpm":true,"keyscale":true,"seed":true}}})";
+    const char* capsNoBpm = R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,
+        "core":{"duration":{"max":600,"auto":false,"editable":true},"bpm":false,"keyscale":true,"seed":true}}})";
+    const char* capsFixedDur = R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,
+        "core":{"duration":{"max":600,"auto":false,"editable":false},"bpm":true,"keyscale":true,"seed":true}}})";
+    auto setup = [] (P& p, const char* backendId, const char* json)
+    {
+        int idx = -1;
+        for (int i = 0; i < 64; ++i)
+            if (P::backendIdForIndex (i) == backendId) { idx = i; break; }
+        auto* bp = p.apvts.getParameter ("backend");
+        if (idx >= 0 && bp != nullptr) bp->setValueNotifyingHost (bp->convertTo0to1 ((float) idx));
+        if (auto* dp = p.apvts.getParameter ("duration")) dp->setValueNotifyingHost (dp->convertTo0to1 (30.0f));
+        if (json != nullptr) { DawStatus st; DawWorker::parseStatus (json, st); p.daw.setStatusForTest (st); }
+    };
+    auto sent = [] (P& p) { return (double) juce::JSON::parse (p.makeRequest ("x", 120.0).toJson())["duration_s"]; };
+    {
+        P p; setup (p, "ace", capsOk); p.setBars (8);
+        const double d = sent (p);
+        std::printf ("  bars=8 bpm=120 caps ok: duration_s sent=%.3f (want 16.000)%c", d, 10);
+        check (std::abs (d - 16.0) < 1.0e-6, "bars 8 at 120 bpm sends duration_s 16");
+        p.setBars (0);
+        const double d0 = sent (p);
+        std::printf ("  bars=0: duration_s sent=%.3f (want Duration 30.000)%c", d0, 10);
+        check (std::abs (d0 - 30.0) < 1.0e-4, "bars 0 sends the Duration field");
+    }
+    auto greyCase = [&] (const char* name, const char* backendId, const char* json, const char* wantTip)
+    {
+        P p; setup (p, backendId, json); p.setBars (8);
+        juce::uint32 fc = 0;
+        const auto m = R::resolveIgnoredFields (backendId, p.daw.getSnapshot(), fc);
+        const double d = sent (p);
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        const bool en = ed->barsEnabledForTest();
+        const auto tip = ed->barsTooltipForTest();
+        std::printf ("  %s: ignBars=%d enabled=%d duration_s=%.3f tip='%s'%c", name, (m & R::ignBars) != 0 ? 1 : 0,
+                     en ? 1 : 0, d, tip.toRawUTF8(), 10);
+        check ((m & R::ignBars) != 0, (juce::String (name) + ": ignBars set").toRawUTF8());
+        check (! en && tip == wantTip, (juce::String (name) + ": Bars greyed with reason").toRawUTF8());
+        check (std::abs (d - 30.0) < 1.0e-4, (juce::String (name) + ": duration_s falls back to Duration").toRawUTF8());
+    };
+    {
+        // Clamp to the Duration range and meter from the host time signature.
+        // HSLINK_TEETH=BARS_METER_OFF = 67ee73f behaviour (always 4/4, no clamp).
+        R::testBarsNoClampNoMeter = juce::String (teethEnv != nullptr ? teethEnv : "") == "BARS_METER_OFF";
+        P p; setup (p, "ace", capsOk); p.setBars (64);
+        const double dLong = (double) juce::JSON::parse (p.makeRequest ("x", 60.0).toJson())["duration_s"];
+        std::printf ("  bars=64 bpm=60: duration_s=%.3f (want 240.000 clamp, old 256)%c", dLong, 10);
+        check (std::abs (dLong - 240.0) < 1.0e-6, "bars 64 at 60 bpm clamps to 240 s");
+        p.setBars (8);
+        p.hostSync.bpm = 120.0; p.hostSync.bpmKnown = true; p.hostSync.hostSyncActive = true; p.hostSync.isLooping = false;
+        p.hostSync.timeSigNum = 3; p.hostSync.timeSigDen = 4;
+        const double d34 = sent (p);
+        std::printf ("  bars=8 bpm=120 3/4: duration_s=%.3f (want 12.000, old 16)%c", d34, 10);
+        check (std::abs (d34 - 12.0) < 1.0e-6, "bars 8 at 120 bpm in 3/4 sends 12 s");
+        p.hostSync.timeSigNum = 6; p.hostSync.timeSigDen = 8;
+        const double d68 = sent (p);
+        std::printf ("  bars=8 bpm=120 6/8: duration_s=%.3f (want 12.000)%c", d68, 10);
+        check (std::abs (d68 - 12.0) < 1.0e-6, "bars 8 at 120 bpm in 6/8 sends 12 s");
+        // E1 regression guards (already-fixed meter code): odd meters and malformed signatures.
+        struct Ts { int num, den; double want; const char* name; };
+        const Ts tsCases[] = { { 7, 8, 14.0, "7/8" }, { 4, 0, 16.0, "4/0" }, { 0, 4, 16.0, "0/4" },
+                               { 5, 4, 20.0, "5/4" }, { 12, 8, 24.0, "12/8" } };
+        for (const auto& c : tsCases)
+        {
+            p.hostSync.timeSigNum = c.num; p.hostSync.timeSigDen = c.den;
+            const double dc = sent (p);
+            std::printf ("  bars=8 bpm=120 %s: duration_s=%.3f (want %.3f)%c", c.name, dc, c.want, 10);
+            check (std::abs (dc - c.want) < 1.0e-6, (juce::String ("bars 8 at 120 bpm in ") + c.name + " sends " + juce::String (c.want, 1) + " s").toRawUTF8());
+        }
+        P q; setup (q, "ace", capsOk); q.setBars (8); // no host: no time signature
+        const double dNo = sent (q);
+        const double fb = R::beatsPerBarForTimesig ({}), fbBad = R::beatsPerBarForTimesig ("0/0");
+        std::printf ("  no timesig: duration_s=%.3f (want 16.000) bpb empty=%.1f bad=%.1f%c", dNo, fb, fbBad, 10);
+        check (std::abs (dNo - 16.0) < 1.0e-6 && fb == 4.0 && fbBad == 4.0, "no time signature falls back to 4/4");
+        R::testBarsNoClampNoMeter = false;
+    }
+    greyCase ("no-bpm caps", "ace", capsNoBpm, "This generator ignores BPM, so Bars has no effect");
+    greyCase ("fixed-duration caps", "ace", capsFixedDur, "This generator has a fixed duration, so Bars has no effect");
+    greyCase ("minimax hand table", "minimax-m3", nullptr, "This generator has a fixed duration, so Bars has no effect");
+    {
+        P p; setup (p, "ace", capsOk);
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        const auto bb = ed->barsBoundsForTest(), db = ed->durationBoundsForTest();
+        std::printf ("  bars bounds %d,%d %dx%d duration %d,%d %dx%d enabled=%d%c", bb.getX(), bb.getY(), bb.getWidth(), bb.getHeight(),
+                     db.getX(), db.getY(), db.getWidth(), db.getHeight(), ed->barsEnabledForTest() ? 1 : 0, 10);
+        check (! bb.isEmpty() && bb.getCentreY() == db.getCentreY() && bb.getHeight() == 24 && bb.getWidth() == 102 && ! bb.intersects (db), "Bars sits in the Duration row, no overlap");
+        check (ed->barsEnabledForTest(), "Bars enabled when BPM and Duration are honoured");
+    }
+    {
+        P::GenSettings g; g.caption = "c"; g.bars = 12;
+        const auto r = P::GenSettings::fromTree (g.toTree ("S"));
+        auto t = g.toTree ("S"); t.removeProperty ("bars", nullptr);
+        const auto old = P::GenSettings::fromTree (t);
+        std::printf ("  bars tree round trip: %d, old preset: %d%c", r.bars, old.bars, 10);
+        check (r.bars == 12, "GenSettings tree round trip keeps Bars");
+        check (old.bars == 0, "old preset without Bars loads 0");
+        P p;
+        p.setBars (4); p.selectSlot (1); p.setBars (16); p.selectSlot (0);
+        const int a = p.getBars(); p.selectSlot (1); const int b = p.getBars();
+        std::printf ("  bars A/B: A=%d B=%d%c", a, b, 10);
+        check (a == 4 && b == 16, "A/B slots keep their own Bars");
+    }
+    R::testNoBars = false;
 }
 
 // Round 6 of the take store: the editor's refresh and paint make no file-system call (N),
@@ -11307,7 +12009,7 @@ void testBackendSwitch (const juce::File& tmpDir)
 
     auto stub = juce::File (juce::SystemStats::getEnvironmentVariable (
         "HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
-    if (! stub.existsAsFile()) { std::printf ("  [INFO] stub not found, skipped\n"); return; }
+    if (! stub.existsAsFile()) { ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped\n"); return; }
     juce::ChildProcess server;
     check (server.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3931", 0), "stub started");
     DawWorker::testBackendCall = &bsCall;
@@ -11898,6 +12600,73 @@ void testBackendSwitch (const juce::File& tmpDir)
 // worker). C-f, C-g: a processor and its editor against the same listener. C-h pins the
 // parameter contract. Teeth: HSLINK_TEETH=CAPS_<name> picks one DawWorker::testCapsMutant
 // (test build only, read here and not in source/). Every line prints got and want.
+// Job D paint gate, in the default run.
+static void testPaintGate()
+{
+    // C-n (Job D): the Bars stepper box and the Avoid hatch paint only where opted in by the
+    // component properties hslinkStepper / hslinkHatch. Any other IncDec label (Take Editor
+    // boxes) and any other disabled TextEditor take the pre-Job-B path (base drawLabel, plain
+    // kField fill). Measured as pixels that differ from the old-path reference render.
+    {
+        HslinkLook look;
+        const auto diffPx = [] (const juce::Image& a, const juce::Image& b)
+        {
+            int n = 0;
+            for (int y = 0; y < a.getHeight(); ++y)
+                for (int x = 0; x < a.getWidth(); ++x)
+                    if (a.getPixelAt (x, y) != b.getPixelAt (x, y)) ++n;
+            return n;
+        };
+        const int w = 60, h = 24;
+        const auto edRender = [&] (bool optIn, bool reference)
+        {
+            juce::TextEditor e;
+            e.setSize (w, h);
+            e.setEnabled (false);
+            if (optIn) e.getProperties().set ("hslinkHatch", true);
+            juce::Image im (juce::Image::ARGB, w, h, true);
+            juce::Graphics g (im);
+            if (reference) { g.setColour (juce::Colour (HslinkLook::kFieldArgb)); g.fillRoundedRectangle (0.0f, 0.0f, (float) w, (float) h, 4.0f); }
+            else look.fillTextEditorBackground (g, w, h, e);
+            return im;
+        };
+        const auto lblRender = [&] (bool optIn, bool reference)
+        {
+            juce::Slider s (juce::Slider::IncDecButtons, juce::Slider::TextBoxLeft);
+            s.setSize (120, h);
+            s.setEnabled (false);
+            if (optIn) s.getProperties().set ("hslinkStepper", true);
+            juce::Label l;
+            s.addAndMakeVisible (l);
+            l.setBounds (0, 0, w, h);
+            l.setText ("4", juce::dontSendNotification);
+            juce::Image im (juce::Image::ARGB, w, h, true);
+            juce::Graphics g (im);
+            if (reference) look.juce::LookAndFeel_V4::drawLabel (g, l);
+            else look.drawLabel (g, l);
+            s.removeChildComponent (&l);
+            return im;
+        };
+        const int edOther = diffPx (edRender (false, false), edRender (false, true));
+        const int edAvoid = diffPx (edRender (true, false), edRender (true, true));
+        const int lbOther = diffPx (lblRender (false, false), lblRender (false, true));
+        const int lbBars  = diffPx (lblRender (true, false), lblRender (true, true));
+        std::printf ("  C-n pixels off the old path (of %d): disabled other editor %d (want 0), Avoid %d (want > 100); other IncDec label %d (want 0), Bars %d (want > 100)%c",
+                     w * h, edOther, edAvoid, lbOther, lbBars, 10);
+        check (edOther == 0, "C-n: a disabled TextEditor without hslinkHatch paints the plain pre-Job-B field (no hatch)");
+        check (edAvoid > 100, "C-n: the Avoid editor (hslinkHatch) paints the disabled hatch");
+        check (lbOther == 0, "C-n: an IncDec label without hslinkStepper (Take Editor box) paints via the base drawLabel");
+        check (lbBars > 100, "C-n: the Bars stepper label (hslinkStepper) paints the stepper box");
+        // E1 regression guard: the real editor opts its Bars stepper and Avoid editor in.
+        HotStepLinkProcessor p;
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        const bool stepProp = ed->barsHasStepperPropForTest(), hatchProp = ed->negativeHasHatchPropForTest();
+        std::printf ("  C-n real editor: barsSlider hslinkStepper=%d negativeEditor hslinkHatch=%d (want 1 1)%c", stepProp ? 1 : 0, hatchProp ? 1 : 0, 10);
+        check (stepProp, "C-n: the real editor's barsSlider carries hslinkStepper");
+        check (hatchProp, "C-n: the real editor's negativeEditor carries hslinkHatch");
+    }
+}
+
 void testBackendCaps()
 {
     const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
@@ -12988,6 +13757,47 @@ static void testPhase()
     check (out[0].contains ("Loading model") && ! out[0].contains ("ETA"), "phase a: loading_model shows Loading model, no ETA");
     check (out[1].contains ("ETA 42 s") && ! out[1].contains ("Loading"), "phase b: no phase, eta 42 shows ETA as before");
     check (! out[2].contains ("Loading") && ! out[2].contains ("ETA"), "phase c: no phase, null eta shows neither");
+}
+
+// SPEC-6: percent when the server reports progress, elapsed-time ETA once over
+// 10%, nothing when progress is unknown. Teeth: -DHSLINK_TEETH=NO_QUEUE_PCT.
+static void testQueuePercentEta()
+{
+    DawJob u;
+    DawWorker::applyJobJson (R"({"id":"x","state":"queued"})", u);
+    const auto su = DawJob::etaText (u, 100000);
+    DawJob s;
+    DawWorker::applyJobJson (R"({"id":"x","state":"running","progress":0.25,"eta_s":30})", s);
+    const auto ss = DawJob::etaText (s, 100000);
+    DawJob e;
+    DawWorker::applyJobJson (R"({"id":"x","state":"running","progress":0.05})", e);
+    e.progStartMs = 1000;                                    // first seen at 5% at t=1 s
+    DawWorker::applyJobJson (R"({"id":"x","state":"running","progress":0.08})", e);
+    const auto e8 = DawJob::etaText (e, 7000);               // 8%: under 10%, no ETA yet
+    DawWorker::applyJobJson (R"({"id":"x","state":"running","progress":0.25})", e);
+    const auto e25 = DawJob::etaText (e, 11000);             // 20% in 10 s -> 75% left = 37.5 s
+    std::printf ("  queue pct: unknown='%s' server='%s' at8='%s' at25='%s'%c",
+                 su.toRawUTF8(), ss.toRawUTF8(), e8.toRawUTF8(), e25.toRawUTF8(), 10);
+    check (su.isEmpty(), "SPEC-6: unknown progress shows nothing (no guess)");
+    check (ss == "  25%  ETA 30 s", "SPEC-6: server progress 0.25 + eta 30 -> '25%  ETA 30 s'");
+    check (e8 == "  8%", "SPEC-6: 8% shows percent, no elapsed ETA under 10%");
+    check (e25 == "  25%  ETA ~38 s", "SPEC-6: 5%->25% in 10 s -> ETA ~38 s");
+}
+
+// DT-2: the queue row shows the same percent/ETA as the job line.
+static void testQueueRowEta()
+{
+    DawJob s;
+    DawWorker::applyJobJson (R"({"id":"x","state":"running","progress":0.25,"eta_s":30})", s);
+    DawJob u;
+    DawWorker::applyJobJson (R"({"id":"y","state":"running"})", u);
+    const auto rs = QueueListComponent::rowEta (s, 100000);
+    const auto ru = QueueListComponent::rowEta (u, 100000);
+    std::printf ("  queue row: known='%s' unknown='%s' jobline='%s'%c",
+                 rs.toRawUTF8(), ru.toRawUTF8(), DawJob::etaText (s, 100000).toRawUTF8(), 10);
+    check (rs == "25%  ETA 30 s", "DT-2: row for 0.25 + eta 30 reads '25%  ETA 30 s'");
+    check (rs == DawJob::etaText (s, 100000).trim(), "DT-2: row text equals the job line text");
+    check (ru.isEmpty(), "DT-2: row for unknown progress is empty");
 }
 
 static void testR4Reach()
@@ -14165,6 +14975,156 @@ void testLongRequests (const juce::File& tmpDir)
                  "N not never: with no headers by the request's own 2500 ms timeout the worker is offline by 3200 ms [guard: no env switch makes the hold endless]");
     }
     std::printf ("  long requests: %d counted checks\n", n);
+}
+
+// Empty take list hint names the two ways to get a take (audit 2026-11-19, gap 1).
+static void testTakeListEmptyHint()
+{
+    const juce::String hint (TakeListComponent::kEmptyHint);
+    const bool gen = hint.contains ("Generate"), add = hint.contains ("Add as take");
+    std::printf ("  take list empty hint '%s': names Generate=%d, names Add as take=%d%c", hint.toRawUTF8(), gen ? 1 : 0, add ? 1 : 0, 10);
+    check (gen && add, "empty take list hint names Generate and Add as take");
+}
+
+// SPEC-3: keyboard browse in the take list. Pure TakeListComponent::keyMoveIndex, then the
+// editor routing on 6 shot takes: arrows move the selection, Space toggles the preview,
+// S toggles the star, a focused text field keeps its keys. Teeth: HSLINK_TEETH=KEYMOVE_STUB.
+static void testTakeKeyBrowse (const juce::File& tmp)
+{
+    const bool stub = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "KEYMOVE_STUB";
+    std::printf ("Take list keyboard browse (SPEC-3)%s%c", stub ? "  [TEETH: KEYMOVE_STUB]" : "", 10);
+    TakeListComponent::testKeyMoveStub = stub;
+    using TL = TakeListComponent;
+    struct M { int cur, n, cols, dx, dy, want; const char* what; };
+    const M cases[] = { { 0, 6, 3, 1, 0, 1, "right" }, { 1, 6, 3, -1, 0, 0, "left" }, { 0, 6, 3, 0, 1, 3, "down one row" },
+                        { 4, 6, 3, 0, -1, 1, "up one row" }, { 0, 6, 3, -1, 0, 0, "left at the start clamps" },
+                        { 5, 6, 3, 1, 0, 5, "right at the end clamps" }, { 4, 6, 3, 0, 1, 5, "down past the end clamps" },
+                        { -1, 6, 3, 1, 0, 0, "nothing selected lands on 0" }, { 0, 0, 3, 1, 0, -1, "empty list" } };
+    int good = 0;
+    for (const auto& m : cases)
+    {
+        const int got = TL::keyMoveIndex (m.cur, m.n, m.cols, m.dx, m.dy);
+        good += got == m.want ? 1 : 0;
+        std::printf ("  K1 %s: from %d (n %d, cols %d, d %d,%d) -> %d (want %d)%c", m.what, m.cur, m.n, m.cols, m.dx, m.dy, got, m.want, 10);
+    }
+    check (good == (int) std::size (cases), "K1: keyMoveIndex moves by cells and rows and clamps at both ends (teeth: KEYMOVE_STUB)");
+
+    auto p = std::make_unique<HotStepLinkProcessor>();
+    const auto dir = tmp.getChildFile ("keybrowse");
+    dir.createDirectory();
+    int added = 0;
+    for (int i = 0; i < 6; ++i)
+    {
+        const auto w = dir.getChildFile ("kb_take_" + juce::String (i) + ".wav");
+        added += collWriteWav (w, 0.3) && p->addShotTake (w) ? 1 : 0;
+    }
+    auto ed = std::make_unique<HotStepLinkEditor> (*p);
+    ed->runRefreshForTest();
+    ed->takeListForTest().setSize (600, 400); // the editor's own layout gives this narrow panel 1 column
+    const auto keys = ed->getTakeCellKeysForTest();
+    const int cols = ed->takeListColumnsForTest();
+    auto sel = [&]
+    {
+        ed->runRefreshForTest();
+        for (const auto& c : ed->getTakeGridForTest().shown())
+            if (c.selected)
+                return c.key;
+        return juce::String();
+    };
+    auto starred = [&] (const juce::String& k)
+    {
+        ed->runRefreshForTest();
+        const auto* c = ed->getTakeGridForTest().find (k);
+        return c != nullptr && c->starred;
+    };
+    auto press = [&] (int code, juce::Component* focus)
+    {
+        HotStepLinkEditor::testFocusOverride = focus;
+        const bool h = ed->keyPressed (juce::KeyPress (code), nullptr);
+        HotStepLinkEditor::testFocusOverride = nullptr;
+        return h;
+    };
+    std::printf ("  K2 setup: takes added %d (want 6), cells %d (want 6), columns %d (want 2..5), editor %dx%d%c", added, keys.size(), cols, ed->getWidth(), ed->getHeight(), 10);
+    check (added == 6 && keys.size() == 6 && cols >= 2 && cols < 6, "K2 [informational]: 6 shot takes show as 6 cells over at least 2 columns and more than 1 row");
+    if (keys.size() != 6 || cols < 2 || cols >= 6)
+    {
+        TakeListComponent::testKeyMoveStub = false;
+        return;
+    }
+    auto* list = &ed->takeListForTest();
+    auto idx = [&] (const juce::String& k) { return keys.indexOf (k); };
+    ed->selectTakeForTest (keys[0]);
+    const auto s0 = sel();
+    press (juce::KeyPress::rightKey, list);
+    const auto sR = sel();
+    press (juce::KeyPress::downKey, list);
+    const auto sD = sel();
+    press (juce::KeyPress::leftKey, list);
+    const auto sL = sel();
+    press (juce::KeyPress::upKey, list);
+    const auto sU = sel();
+    press (juce::KeyPress::upKey, list);
+    const auto sU2 = sel();
+    std::printf ("  K3 arrows from cell 0: start %d, Right %d (want 1), Down %d (want %d), Left %d (want %d), Up %d (want 0), Up again %d (want 0, clamped)%c",
+                 idx (s0), idx (sR), idx (sD), 1 + cols, idx (sL), cols, idx (sU), idx (sU2), 10);
+    check (idx (s0) == 0 && idx (sR) == 1 && idx (sD) == 1 + cols && idx (sL) == cols && idx (sU) == 0 && idx (sU2) == 0,
+           "K3: Right, Down, Left, Up move the selected take by one cell or one row and Up clamps at the top (teeth: KEYMOVE_STUB)");
+    const bool hSp1 = press (juce::KeyPress::spaceKey, list);
+    const auto sSp1 = sel();
+    const bool hSp2 = press (juce::KeyPress::spaceKey, list);
+    const auto sSp2 = sel();
+    std::printf ("  K4 Space: handled %d, preview after 1st press '%s' (want none), after 2nd cell %d (want 0)%c", (int) (hSp1 && hSp2), sSp1.toRawUTF8(), idx (sSp2), 10);
+    check (hSp1 && hSp2 && sSp1.isEmpty() && idx (sSp2) == 0, "K4: Space stops the playing take's preview and starts it again on the same take");
+    const bool st0 = starred (keys[0]);
+    const bool hS = press ('S', list);
+    const bool st1 = starred (keys[0]);
+    press ('s', list);
+    const bool st2 = starred (keys[0]);
+    std::printf ("  K5 S on cell 0: handled %d, starred %d -> %d -> %d (want 0 1 0)%c", (int) hS, (int) st0, (int) st1, (int) st2, 10);
+    check (hS && ! st0 && st1 && ! st2, "K5: S toggles the star of the selected take, twice gives it back");
+    juce::Component* field = &ed->keyEditorForTest();
+    const auto before = sel();
+    const bool hT = press (juce::KeyPress::rightKey, field) || press ('S', field) || press (juce::KeyPress::spaceKey, field);
+    const auto after = sel();
+    const bool stT = starred (keys[0]);
+    const bool hNone = press (juce::KeyPress::rightKey, nullptr);
+    std::printf ("  K6 text field focused: any key handled %d (want 0), selection %d -> %d (want same), star %d (want 0); no focus: handled %d (want 0)%c",
+                 (int) hT, idx (before), idx (after), (int) stT, (int) hNone, 10);
+    check (! hT && before == after && ! stT && ! hNone, "K6: with a text field focused (or the list not focused) the keys do nothing to the list");
+    ed.reset();
+    TakeListComponent::testKeyMoveStub = false;
+}
+
+// SPEC-2: TakeGrid::arrange orders and filters the TAKES list. Teeth: HSLINK_TEETH=SORT_STUB.
+static void testTakeSortFilter()
+{
+    std::printf ("Take list sort and filter (SPEC-2)%c", 10);
+    TakeGrid::testArrangeStub = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "SORT_STUB";
+    struct In { const char* key; int number; bool starred; double bpm; };
+    const In ins[] = { { "a", 1, false, 120.0 }, { "b", 3, true, 0.0 }, { "c", 2, true, 140.0 }, { "d", 4, false, 90.0 }, { "e", 5, false, 0.0 } };
+    std::vector<TakeGrid::Cell> cells;
+    for (const auto& i : ins)
+    {
+        TakeGrid::Cell c;
+        c.key = i.key; c.number = i.number; c.starred = i.starred; c.resolved.bpm = i.bpm; c.shown = true;
+        cells.push_back (c);
+    }
+    auto keys = [] (const std::vector<TakeGrid::Cell>& v) { juce::String s; for (const auto& c : v) s << c.key; return s; };
+    struct Row { TakeGrid::SortMode mode; bool only; const char* want; const char* what; };
+    const Row rows[] = {
+        { TakeGrid::SortMode::newest,       false, "edbca", "newest: take number high to low" },
+        { TakeGrid::SortMode::starredFirst, false, "bcade", "starred first, list order kept" },
+        { TakeGrid::SortMode::tempo,        false, "cadbe", "tempo fastest first, no tempo last" },
+        { TakeGrid::SortMode::newest,       true,  "bc",    "starred only, newest" },
+        { TakeGrid::SortMode::tempo,        true,  "cb",    "starred only, tempo" },
+    };
+    for (const auto& r : rows)
+    {
+        const auto got = keys (TakeGrid::arrange (cells, r.mode, r.only));
+        std::printf ("  %-40s got %-6s want %s%c", r.what, got.toRawUTF8(), r.want, 10);
+        check (got == r.want, r.what);
+    }
+    TakeGrid::testArrangeStub = false;
 }
 
 void testJobLabels()
@@ -15630,9 +16590,13 @@ static float labelTextWidth (const juce::Label& l)
 // (88bpm), and Fit to bars 88 on an unnamed take, must land within 5 ms of the true
 // downbeat. Teeth: build with HSLINK_TEETH=REPHASE (rephase returns its input).
 // Nothing is written to disk.
-[[maybe_unused]] static void testRephase()
+static void testRephase()
 {
-    std::printf ("Rephase: a related estimate's downbeat moved to beat 1 of the known tempo%c", 10);
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    // Teeth: REPHASE_OFF (rephase returns its input), REPHASE_OLD_PHASE (steps from the estimate's own downbeat).
+    TempoResolve::testRephaseMutant = teethVar == "REPHASE_OFF" ? 1 : teethVar == "REPHASE_OLD_PHASE" ? 2 : 0;
+    std::printf ("Rephase: a related estimate's downbeat moved to beat 1 of the known tempo, mutant %s%c",
+                 teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
     const double sr = 44100.0, bpm = 88.0, trueDb = 0.25, beat = 60.0 / bpm, bar = 4.0 * beat;
     const int n = (int) (sr * 16.0);
     std::vector<float> mono ((std::size_t) n, 0.0f);
@@ -15685,6 +16649,94 @@ static float labelTextWidth (const juce::Label& l)
         const auto oldR = TempoResolve::resolve (old, "take_88bpm.wav", 0.0);
         guardCheck (oldR.downbeatSec == m.downbeatSec, "[guard] rephase: no onsets keeps the estimate's downbeat");
     }
+
+    // W2 itself: the estimate's downbeat is on NO beat of the 88 grid (the estimate locked
+    // onto a 3:2 or 2:3 pulse with its own phase), so no step from it can reach beat 1.
+    // Forced offsets from the true downbeat: 0.31 s before it and 0.123 s after it.
+    for (const double est : { 132.0, 58.667 })
+        for (const double off : { -0.31, 0.123 })
+        {
+            TempoMeasure::Result m = base;
+            m.valid = true;
+            m.level = TempoMeasure::Level::high;
+            m.bpm = est;
+            m.driftMs = 2.0;
+            m.downbeatSec = trueDb + off;
+            while (m.downbeatSec < 0.0)
+                m.downbeatSec += bar;
+            const auto named = TempoResolve::resolve (m, "take_88bpm.wav", 0.0);
+            const auto host = TempoResolve::resolve (m, "take_no_tempo.wav", 88.0);
+            std::printf ("  off-grid estimate %.3f, downbeat %.4f (%+.3f s from beat 1): before %.1f ms; file name %.1f ms, host %.1f ms (want each under 5)%c",
+                         est, m.downbeatSec, off, errMs (m.downbeatSec), errMs (named.downbeatSec), errMs (host.downbeatSec), 10);
+            check (errMs (m.downbeatSec) > 100.0, "rephase W2 setup: the forced downbeat is off beat 1");
+            check (errMs (named.downbeatSec) < 5.0 && errMs (host.downbeatSec) < 5.0,
+                   (juce::String ("rephase W2: off-grid estimate ") + juce::String (est, 3) + ", offset " + juce::String (off, 3) + " gives beat 1 of 88 within 5 ms").toRawUTF8());
+        }
+
+    // A flat pile: every beat the same strength, nothing marks beat 1. No guess among the
+    // four beats: the estimate's downbeat goes to the nearest beat of the grid.
+    {
+        std::vector<float> flat ((std::size_t) n, 0.0f);
+        for (int k = 0;; ++k)
+        {
+            const int s0 = (int) std::llround ((trueDb + beat * (double) k) * sr);
+            if (s0 >= n)
+                break;
+            for (int i = 0; i < 600 && s0 + i < n; ++i)
+                flat[(std::size_t) (s0 + i)] += 0.8f * (float) (std::exp (-(double) i / 90.0) * std::sin (2.0 * 3.14159265358979 * 1500.0 * (double) i / sr));
+        }
+        auto m = TempoMeasure::analyse (flat.data(), flat.size(), sr);
+        m.valid = true;
+        m.level = TempoMeasure::Level::high;
+        m.bpm = 132.0;
+        m.downbeatSec = trueDb - 0.31 + bar;
+        const auto named = TempoResolve::resolve (m, "take_88bpm.wav", 0.0);
+        std::printf ("  flat accents: downbeat in %.4f (%.1f ms from beat 1) out %.4f (%.1f ms from beat 1; want under 5, the nearest beat of the grid)%c",
+                     m.downbeatSec, errMs (m.downbeatSec), named.downbeatSec, errMs (named.downbeatSec), 10);
+        check (errMs (m.downbeatSec) > 100.0 && errMs (named.downbeatSec) < 5.0,
+               "rephase: beats of equal strength (no clear beat 1) put the downbeat on the nearest beat of the grid, no guess among the four");
+    }
+
+    // The real measurer on a drum take (kick 1.0 on beat 1, 0.7 on beat 3, snare on 2 and 4,
+    // hats on the eighths), first beat at 0.25 s: its own downbeat at 88 is the reference,
+    // then the same onsets with the estimate forced to 132 and a phase off the grid.
+    {
+        std::vector<TempoTest::Hit> hits;
+        for (int k = 0; trueDb + beat * (double) k < 15.0; ++k)
+        {
+            const double t = trueDb + beat * (double) k;
+            hits.push_back ({ t, TempoTest::kick, (k % 4) == 0 ? 1.0f : ((k % 4) == 2 ? 0.7f : 0.0f) });
+            if ((k % 4) == 1 || (k % 4) == 3)
+                hits.push_back ({ t, TempoTest::snare, 0.6f });
+            hits.push_back ({ t + beat * 0.5, TempoTest::hat, 0.3f });
+        }
+        auto dx = TempoTest::render (hits, sr, 16.0);
+        const auto at88 = TempoMeasure::analyse (dx.data(), dx.size(), sr);
+        std::printf ("  drum take: analyse bpm=%.3f level=%s downbeat=%.4f (true %.2f) topOnsets=%d%c", at88.bpm, TempoMeasure::levelName (at88.level),
+                     at88.downbeatSec, trueDb, (int) at88.topOnsets.size(), 10);
+        // The detector's strengths barely tell beat 1 from the others here (about 14.4 against 13.6),
+        // so the beat is the nearest one to the estimate's downbeat: right while that is within half
+        // a beat (0.34 s) of beat 1. Two asserted cases inside it, one printed outside it.
+        for (const double off : { 0.2, -0.25, -0.5 })
+        {
+            TempoMeasure::Result m = at88;
+            m.valid = true;
+            m.level = TempoMeasure::Level::high;
+            m.bpm = 132.0;
+            m.downbeatSec = trueDb + off; // off the 88 grid
+            while (m.downbeatSec < 0.0)
+                m.downbeatSec += bar;
+            const auto named = TempoResolve::resolve (m, "take_88bpm.wav", 0.0);
+            const bool inside = std::abs (off) < 0.5 * beat;
+            std::printf ("  drum take at a forced 3:2 estimate (132), downbeat %+.2f s from beat 1: in %.4f -> out %.4f (%.1f ms from beat 1; %s)%c",
+                         off, m.downbeatSec, named.downbeatSec, errMs (named.downbeatSec),
+                         inside ? "want under 5" : "outside half a beat: the nearest beat is the wrong one, a known limit, not asserted", 10);
+            if (inside)
+                check (errMs (m.downbeatSec) > 100.0 && errMs (named.downbeatSec) < 5.0,
+                       (juce::String ("rephase W2: a drum take at a forced 3:2 estimate, downbeat ") + juce::String (off, 2) + " s from beat 1, lands on beat 1 within 5 ms").toRawUTF8());
+        }
+    }
+    TempoResolve::testRephaseMutant = 0;
 }
 
 // C1 to C4 TempoResolve::resolve and the tag (TakeGrid::tempoTagOf, 3 arguments), C5 the
@@ -15745,8 +16797,9 @@ static void testTempoFallback (const juce::File& tmp)
         const auto unset = TempoResolve::applyFitBars (TempoResolve::resolve (est, "take_no_tempo.wav", 0.0), 0.0);
         std::printf ("  C0 estimate 130.1 + Fit to bars 88: bpm=%.4f source=%s tag='%s' (want 88.0000 fit_bars '88.00 bpm (bars)'); named=%.4f %s (want 120 file_name); unset=%.4f %s (want 130.1 measured)%c",
                      r.bpm, sn (r.source), tag.text.toRawUTF8(), named.bpm, sn (named.source), unset.bpm, sn (unset.source), 10);
-        ck (r.bpm == 88.0 && r.source == Source::fitBars && tag.text == "88.00 bpm (bars)",
-            "C0: a user-set Fit to bars 88 beats the estimate 130.1, tag '88.00 bpm (bars)'");
+        // 130.1 on 88 is a 3:2 pulse, so the drag pads from this grid (card 96f2fb35): the tag says where bar 1 sits.
+        ck (r.bpm == 88.0 && r.source == Source::fitBars && tag.text == "88.00 bpm (bars)  db +250 ms",
+            "C0: a user-set Fit to bars 88 beats the estimate 130.1, tag '88.00 bpm (bars)  db +250 ms' (3:2: the db of the 88 grid)");
         guard (named.bpm == 120.0 && named.source == Source::fileName && unset.bpm == 130.1 && unset.source == Source::measured,
                "C0: the file name still wins; an unset field changes nothing");
     }
@@ -15932,7 +16985,7 @@ static void testTempoFallback (const juce::File& tmp)
                          (int) (c.oldSource != Source::none), 10);
             guard (rewritten && ! added.item.sidecar().loadFileAsString().contains ("tempo_source") && oldFound && old.tempoMeasured && old.resolvedTempo.bpm == c.oldBpm
                        && old.resolvedTempo.source == c.oldSource && old.resolvedTempo.snapEnabled == (c.oldSource != Source::none)
-                       && oldTag.text == (c.oldSource == Source::measured ? "133.00 bpm  3 ms" : "tempo ?"),
+                       && oldTag.text == (c.oldSource == Source::measured ? "133.00 bpm  3 ms  db +250 ms" : "tempo ?"), // the 0.25 s downbeat is off a bar line: slice 2 adds db
                    juce::String ("C5: '") + c.file + "' without tempo_source loads as " + sn (c.oldSource));
         }
     }
@@ -16641,6 +17694,135 @@ static void testWarpCutPin (const juce::File& tmp)
             check (std::abs (a.bpm - 120.0) <= 0.05 && after >= 16 && placed >= 16, "F1: AUTO-WARP on the 120 kick/hat take: bpm within 0.05 of 120 and at least 16 markers");
             check (u && afterUndo == before && after != before, "F1: one undo returns the prior marker count");
 
+            // Card 30374d77 step 2: the stored Raw / Auto-Warp mode and the one automatic AUTO-WARP of a take that opens.
+            {
+                const auto teethAo = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+                TakeEditorPanel::testAutoOpenIgnoresMode = teethAo == "AO_IGNORES_MODE";
+                TakeEditorPanel::testAutoOpenNoGate = teethAo == "AO_NO_GATE";
+                TakeEditorPanel::testAutoOpenOverStored = teethAo == "AO_OVER_STORED";
+                // One panel per case: open, pump until the header is in, report.
+                auto openCase = [&] (TakeEditorPanel& pn, const TakeEditorPanel::Take& t, bool autoMode)
+                {
+                    pn.setSize (490, 566);
+                    pn.onSetEdit = [] (const juce::File&, const TakeEdit::EditData&) { return true; };
+                    pn.setAutoWarpOnOpen (autoMode);
+                    pn.open (t);
+                    for (int i = 0; i < 500 && ! pn.headerReadyForTest() && ! pn.peaksFailedForTest(); ++i)
+                    {
+                        juce::Thread::sleep (10);
+                        pn.tick();
+                    }
+                    pn.tick();
+                };
+                // 1. Raw (the default mode): nothing is placed.
+                {
+                    TakeEditorPanel pn;
+                    openCase (pn, take, false);
+                    const int calls = pn.autoWarpOpenCallsForTest(), markers = (int) pn.warpMarkersForTest().size();
+                    std::printf ("  AO1: Raw mode: auto calls=%d (want 0), pending=%d (want 0), markers=%d%c", calls, (int) pn.autoWarpPendingForTest(), markers, 10);
+                    check (calls == 0 && ! pn.autoWarpPendingForTest(), "AO1: in Raw mode (the default) opening a measured take places no markers");
+                }
+                // 2. Auto mode, measurement already in: one AUTO-WARP, once.
+                std::vector<WarpMarkers::Marker> autoMarkers;
+                {
+                    TakeEditorPanel pn;
+                    openCase (pn, take, true);
+                    for (int i = 0; i < 5; ++i)
+                        pn.tick();
+                    const int calls = pn.autoWarpOpenCallsForTest(), markers = (int) pn.warpMarkersForTest().size();
+                    const auto info = pn.lastAutoWarpForTest();
+                    autoMarkers = pn.warpMarkersForTest();
+                    std::printf ("  AO2: Auto mode, measured: auto calls=%d (want 1), markers=%d (want >= 16), bpm=%.3f beats=%d%c", calls, markers, info.bpm, info.beats, 10);
+                    check (calls == 1 && markers >= 16 && std::abs (info.bpm - 120.0) <= 0.05, "AO2: in Auto mode a measured take opens with its markers placed, once, on 120 bpm");
+                    const bool u = pn.undoForTest();
+                    const int afterUndo = (int) pn.warpMarkersForTest().size();
+                    std::printf ("  AO2: one undo -> markers=%d (want fewer than %d)%c", afterUndo, markers, 10);
+                    check (u && afterUndo < markers, "AO2: the automatic warp is one undo step");
+                }
+                // 3. Auto mode, the measurement arrives after the header: waits, then runs once.
+                {
+                    auto late = take;
+                    late.tempo = TempoMeasure::Result();
+                    TakeEditorPanel pn;
+                    openCase (pn, late, true);
+                    const int callsBefore = pn.autoWarpOpenCallsForTest();
+                    const bool pendingBefore = pn.autoWarpPendingForTest();
+                    pn.setLiveTempo (take.tempo);
+                    pn.setLiveTempo (take.tempo);
+                    const int calls = pn.autoWarpOpenCallsForTest(), markers = (int) pn.warpMarkersForTest().size();
+                    std::printf ("  AO3: no measurement yet: calls=%d (want 0) pending=%d (want 1); after it arrives: calls=%d (want 1), markers=%d (want >= 16)%c",
+                                 callsBefore, (int) pendingBefore, calls, markers, 10);
+                    check (callsBefore == 0 && pendingBefore, "AO3: with no measurement the take stays Raw and the auto warp waits");
+                    check (calls == 1 && markers >= 16, "AO3: the measurement arriving later triggers one auto warp");
+                }
+                // 4. Auto mode, low confidence: stays Raw (same markers as Raw mode on the same take).
+                {
+                    auto weak = take;
+                    weak.tempo.level = TempoMeasure::Level::low;
+                    TakeEditorPanel rawPn, pn;
+                    openCase (rawPn, weak, false);
+                    openCase (pn, weak, true);
+                    const int calls = pn.autoWarpOpenCallsForTest(), markers = (int) pn.warpMarkersForTest().size(), rawMarkers = (int) rawPn.warpMarkersForTest().size();
+                    std::printf ("  AO4: level low: calls=%d (want 0), markers=%d vs Raw %d (want equal), pending=%d (want 1)%c", calls, markers, rawMarkers, (int) pn.autoWarpPendingForTest(), 10);
+                    check (calls == 0 && markers == rawMarkers && pn.autoWarpPendingForTest(), "AO4: below medium confidence the take is left Raw");
+                }
+                // 5. Auto mode, the take has a warp of its own: untouched.
+                {
+                    auto own = take;
+                    own.warpMarkers = autoMarkers;
+                    own.warpMarkers[2].dstFrame += 777; // not what AUTO-WARP would place
+                    own.warpMarkersEdited = true;
+                    TakeEditorPanel pn;
+                    openCase (pn, own, true);
+                    const int calls = pn.autoWarpOpenCallsForTest();
+                    const bool same = pn.warpMarkersForTest().size() == own.warpMarkers.size() && pn.warpMarkersForTest()[2].dstFrame == own.warpMarkers[2].dstFrame;
+                    std::printf ("  AO5: stored warp: calls=%d (want 0), markers kept=%d (want 1)%c", calls, (int) same, 10);
+                    check (calls == 0 && same, "AO5: a take with its own stored warp is never auto-warped");
+                }
+                // 6. Auto mode, the user edits before the measurement arrives: no warp over the edit.
+                {
+                    auto late = take;
+                    late.tempo = TempoMeasure::Result();
+                    TakeEditorPanel pn;
+                    openCase (pn, late, true);
+                    pn.createLoopForTest ((juce::int64) (4.0 * sr));
+                    const bool pendingAfterEdit = pn.autoWarpPendingForTest();
+                    pn.setLiveTempo (take.tempo);
+                    const int calls = pn.autoWarpOpenCallsForTest();
+                    std::printf ("  AO6: user edit first: pending=%d (want 0), calls after the measurement=%d (want 0)%c", (int) pendingAfterEdit, calls, 10);
+                    check (! pendingAfterEdit && calls == 0, "AO6: a user edit before the measurement cancels the automatic warp");
+                }
+                TakeEditorPanel::testAutoOpenIgnoresMode = false;
+                TakeEditorPanel::testAutoOpenNoGate = false;
+                TakeEditorPanel::testAutoOpenOverStored = false;
+                // 7. The stored mode: default Raw, round trip, other keys kept.
+                {
+                    const auto before = juce::SystemStats::getEnvironmentVariable ("HSLINK_SETTINGS_FILE", {});
+                    const auto sf = dir.getChildFile ("awmode_store").getChildFile ("LINK.settings");
+                    sf.getParentDirectory().createDirectory();
+                    _putenv_s ("HSLINK_SETTINGS_FILE", sf.getFullPathName().toRawUTF8());
+                    const bool scratchFile = HotStepLinkProcessor::keyStoreFile() == sf && sf.isAChildOf (tmp);
+                    check (scratchFile, "AO7: the settings file under test is the scratch one");
+                    if (scratchFile)
+                    {
+                        const bool none = HotStepLinkProcessor::loadAutoWarpOnOpen();
+                        const bool rawNoWrite = HotStepLinkProcessor::saveAutoWarpOnOpen (false);
+                        const bool stillNoFile = ! sf.existsAsFile();
+                        sf.replaceWithText ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<PROPERTIES>\n  <VALUE name=\"dawKey\" val=\"DUMMY-KEY-FOR-TEST-AO\"/>\n  <VALUE name=\"futureKey\" val=\"keep me\"/>\n</PROPERTIES>\n");
+                        const bool setOn = HotStepLinkProcessor::saveAutoWarpOnOpen (true);
+                        const bool on = HotStepLinkProcessor::loadAutoWarpOnOpen();
+                        const bool keyKept = HotStepLinkProcessor::loadStoredKey() == "DUMMY-KEY-FOR-TEST-AO" && sf.loadFileAsString().contains ("keep me");
+                        const bool setOff = HotStepLinkProcessor::saveAutoWarpOnOpen (false);
+                        const bool off = HotStepLinkProcessor::loadAutoWarpOnOpen();
+                        std::printf ("  AO7: no file -> %d (want 0), Raw save writes no file=%d (want 1); set on ok=%d read=%d (want 1 1), other keys kept=%d (want 1); set off ok=%d read=%d (want 1 0)%c",
+                                     (int) none, (int) (rawNoWrite && stillNoFile), (int) setOn, (int) on, (int) keyKept, (int) setOff, (int) off, 10);
+                        check (! none && rawNoWrite && stillNoFile, "AO7: with no settings file the mode is Raw and saving Raw writes nothing");
+                        check (setOn && on && keyKept && setOff && ! off, "AO7: the mode round-trips and the key and unknown values are kept");
+                    }
+                    _putenv_s ("HSLINK_SETTINGS_FILE", before.toRawUTF8());
+                }
+            }
+
             panel.redoForTest();
             if (panel.warpMarkersForTest().size() > 8)
             {
@@ -17126,6 +18308,8 @@ static void testWarpCropLength (const juce::File& tmp)
         else
             w->writeFromAudioSampleBuffer (in, 0, in.getNumSamples());
     }
+    // Teeth: HSLINK_TEETH=WARP_CROP_WHOLE makes a warp render keep the whole take (the code before c97e894).
+    struct WholeGuard { WholeGuard() { TakeEdit::testWarpKeepsWholeTake = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "WARP_CROP_WHOLE"; } ~WholeGuard() { TakeEdit::testWarpKeepsWholeTake = false; } } wholeGuard;
     auto run = [&] (const char* label, const char* destName, const std::vector<WarpMarkers::Marker>& warp, std::int64_t want)
     {
         TakeEdit::EditRequest rq;
@@ -20537,13 +21721,16 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
     juce::StringArray rest;
     bool refHintSeenShot = false, noSourceShot = false, firstRunShot = false, captureShot = false;
     int cardW = 0, cardH = 0;
-    bool closedList = false, withSettings = false, withLoop = false, withSeam = false, withSnap = false, withZero = false, noTempo = false, withFit = false, withPlayhead = false, withWarp = false, addMarker = false, removeMarker = false, badName = false, withQuant = false, withCue = false, withAutoWarp = false, withCut = false, withPin = false, withMidiPicker = false, keyRevealShot = false;
+    bool emptyListShot = false; // --emptylist: the empty take list alone at one 170 px cell, then exit
+    bool closedList = false, withSettings = false, withLoop = false, withSeam = false, withSnap = false, withZero = false, noTempo = false, withFit = false, withPlayhead = false, withWarp = false, addMarker = false, removeMarker = false, badName = false, withQuant = false, withCue = false, withAutoWarp = false, withCut = false, withPin = false, withSlices = false, withMidiPicker = false, keyRevealShot = false;
     double zoomShot = 1.0;
     int selectShot = 0;
+    int shotSens = -1; // --sens <0..100>: with --slices, the sensitivity slider set to this percent
     juce::String takeName ("Kick hat 120.wav");
     juce::String shotBackend ("-"); // --backend <id|auto>: "-" = leave the default
     juce::String shotBackends; // --backends <id,id>: a listener in this process lists these, so the rest is marked
     int shotMenuHighlight = 0; // --menuhighlight <item id>: the highlighted row of that menu (default: the selection)
+    bool promptCardShot = false, promptGreyed = false; // --promptcard [--greyed]: prompt card with Avoid and Bars filled, audited
     bool withBackendMenu = false; // --backendmenu: with --settings, the Backend menu open (a child of the editor, not a desktop window)
     for (int i = 2; i < argc; ++i)
     {
@@ -20565,6 +21752,8 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
             withZero = true;
         else if (arg == "--notempo")
             withSnap = noTempo = true;
+        else if (arg == "--emptylist")
+            emptyListShot = true;
         else if (arg == "--fit")
             withFit = true;
         else if (arg == "--playhead")
@@ -20575,6 +21764,10 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
             withAutoWarp = true;
         else if (arg == "--pin")
             withPin = true;
+        else if (arg == "--slices")
+            withSlices = true;
+        else if (arg == "--sens")
+            shotSens = i + 1 < argc ? juce::String::fromUTF8 (argv[++i]).getIntValue() : -1;
         else if (arg == "--cutsplice")
             withLoop = withCut = true;
         else if (arg == "--nocarry")
@@ -20619,6 +21812,10 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
             cardW = i + 1 < argc ? juce::String::fromUTF8 (argv[++i]).getIntValue() : 0;
             cardH = i + 1 < argc ? juce::String::fromUTF8 (argv[++i]).getIntValue() : 0;
         }
+        else if (arg == "--promptcard")
+            closedList = promptCardShot = true;
+        else if (arg == "--greyed")
+            closedList = promptCardShot = promptGreyed = true; // caps: BPM and Avoid ignored, so Avoid and Bars grey
         else if (arg == "--refhintseen")
             refHintSeenShot = true; // dismiss the first-run reference hint (writes the scratch settings file only)
         else
@@ -20636,7 +21833,7 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
     if (badName || ! juce::File::isAbsolutePath (outPath) || (inPath.isNotEmpty() && ! juce::File::isAbsolutePath (inPath))
         || (rest.size() != 0 && rest.size() != 2) || (rest.size() == 2 && (w < 200 || h < 200 || w > 4000 || h > 4000)))
     {
-        std::printf ("usage: HSLINK_Tests editor-shot [--settings] [--backend <id|auto>] [--backends <id,id>] [--backendmenu] [--menuhighlight <id>] [--midipicker] [--loop] [--seam] [--playhead] [--snap] [--zero] [--notempo] [--fit] [--takename <name.wav>] <out.png> [in.wav] [width height]  (full paths)%c", 10);
+        std::printf ("usage: HSLINK_Tests editor-shot [--promptcard] [--greyed] [--settings] [--backend <id|auto>] [--backends <id,id>] [--backendmenu] [--menuhighlight <id>] [--midipicker] [--loop] [--seam] [--playhead] [--snap] [--zero] [--notempo] [--fit] [--takename <name.wav>] <out.png> [in.wav] [width height]  (full paths)%c", 10);
         return 2;
     }
     const juce::File out (outPath);
@@ -20645,6 +21842,22 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
     {
         std::printf ("editor-shot: refused (an output exists already, the name is not .png, or its folder is missing)%c", 10);
         return 1;
+    }
+    if (emptyListShot)
+    {
+        TakeListComponent tl;
+        tl.setBounds (0, 0, TakeListComponent::kMinCellW, TakeListComponent::kCellH);
+        juce::Image img (juce::Image::ARGB, tl.getWidth() * 2, tl.getHeight() * 2, true);
+        {
+            juce::Graphics g (img);
+            g.fillAll (juce::Colour (0xff15171a));
+            g.addTransform (juce::AffineTransform::scale (2.0f));
+            tl.paintEntireComponent (g, false);
+        }
+        juce::FileOutputStream os (out);
+        const bool ok = os.openedOk() && juce::PNGImageFormat().writeImageToStream (img, os);
+        std::printf ("editor-shot: empty take list %dx%d -> %s ok=%d%c", tl.getWidth(), tl.getHeight(), out.getFullPathName().toRawUTF8(), ok ? 1 : 0, 10);
+        return ok ? 0 : 1;
     }
     const auto take = tmp.getChildFile ("shot_dl").getChildFile (takeName);
     take.getParentDirectory().createDirectory();
@@ -20772,6 +21985,24 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
             // SOURCE panel: the 8 s take as the source clip, so the waveform is drawn.
             if (! firstRunShot)
                 p->setSourceFile (take.getSiblingFile ("Dusty keys loop.wav"));
+            if (promptCardShot)
+            {
+                // --promptcard: caption, Avoid and Bars filled; --greyed: an ace status whose caps drop BPM and Avoid.
+                p->setCaption ("dusty boom bap drums, warm keys");
+                p->setNegative ("vocals, distorted guitar");
+                p->setBars (8);
+                int idx = -1;
+                for (int bi = 0; bi < 64; ++bi)
+                    if (HotStepLinkProcessor::backendIdForIndex (bi) == "ace") { idx = bi; break; }
+                if (auto* bp = p->apvts.getParameter ("backend"); bp != nullptr && idx >= 0)
+                    bp->setValueNotifyingHost (bp->convertTo0to1 ((float) idx));
+                const char* json = promptGreyed
+                    ? R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,"core":{"duration":{"max":600,"auto":false,"editable":true},"bpm":false,"keyscale":true,"negativePrompt":false,"seed":true}}})"
+                    : R"({"loaded_model":"m","capabilities":{"backend":"ace","up":true,"core":{"duration":{"max":600,"auto":false,"editable":true},"bpm":true,"keyscale":true,"negativePrompt":true,"seed":true}}})";
+                DawStatus st;
+                DawWorker::parseStatus (json, st);
+                p->daw.setStatusForTest (st);
+            }
             FakePlayHead shotHead; // --capture only
             auto ed = std::make_unique<HotStepLinkEditor> (*p);
             if (w > 0)
@@ -20962,6 +22193,47 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
                              sw.refHintShowing() ? 1 : 0, wa.getWidth(), wa.getHeight(), lines.size(),
                              lines.size() * SourceWaveView::kRefHintLineH, HotStepLinkProcessor::keyStoreFile().getFullPathName().toRawUTF8(), 10);
             }
+            if (promptCardShot)
+            {
+                // Prompt card audit: Duration/Bars/Takes row bounds, the Bars textbox and buttons, overlaps.
+                { const auto pc = ed->previewCardForTest(); std::printf ("editor-shot: preview card x=%d y=%d w=%d h=%d%c", pc.getX(), pc.getY(), pc.getWidth(), pc.getHeight(), 10); }
+                const auto bb = ed->barsBoundsForTest(), db = ed->durationBoundsForTest();
+                std::printf ("editor-shot: promptcard editor %dx%d avoid enabled=%d bars enabled=%d tip '%s'%c", ed->getWidth(), ed->getHeight(),
+                             ed->negativeEnabledForTest() ? 1 : 0, ed->barsEnabledForTest() ? 1 : 0, ed->barsTooltipForTest().toRawUTF8(), 10);
+                std::printf ("  duration %d %d %d %d | bars %d %d %d %d%c", db.getX(), db.getY(), db.getWidth(), db.getHeight(),
+                             bb.getX(), bb.getY(), bb.getWidth(), bb.getHeight(), 10);
+                for (auto* c : ed->getChildren())
+                    if (c->getBounds() == bb)
+                        for (auto* k : c->getChildren())
+                        {
+                            const auto r = k->getBounds();
+                            juce::String kind = dynamic_cast<juce::Button*> (k) != nullptr ? "button" : (dynamic_cast<juce::Label*> (k) != nullptr ? "textbox" : "other");
+                            std::printf ("  bars child %-7s %d %d %d %d visible=%d%c", kind.toRawUTF8(), r.getX(), r.getY(), r.getWidth(), r.getHeight(), k->isVisible() ? 1 : 0, 10);
+                        }
+                int over = 0;
+                const auto kids = ed->getChildren();
+                for (auto* c : kids)
+                {
+                    if (! c->isVisible() || c->getBounds().isEmpty() || c->getY() < db.getY() - 120 || c->getY() > db.getBottom() + 60)
+                        continue;
+                    const auto r = c->getBounds();
+                    std::printf ("  row child %-24s %4d %4d %4d %4d%c", typeid (*c).name() + 6, r.getX(), r.getY(), r.getWidth(), r.getHeight(), 10);
+                }
+                for (int a = 0; a < kids.size(); ++a)
+                    for (int b2 = a + 1; b2 < kids.size(); ++b2)
+                    {
+                        auto* ca = kids[a]; auto* cb = kids[b2];
+                        if (! ca->isVisible() || ! cb->isVisible()) continue;
+                        if ((ca->getBounds() == bb || cb->getBounds() == bb || ca->getBounds() == db || cb->getBounds() == db)
+                            && ca->getBounds().intersects (cb->getBounds()))
+                        {
+                            ++over;
+                            std::printf ("  OVERLAP: %s %s and %s %s%c", typeid (*ca).name() + 6, ca->getBounds().toString().toRawUTF8(),
+                                         typeid (*cb).name() + 6, cb->getBounds().toString().toRawUTF8(), 10);
+                        }
+                    }
+                std::printf ("editor-shot: promptcard row overlaps=%d%c", over, 10);
+            }
             juce::FileOutputStream os (out);
             const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
             const bool ok = img.isValid() && os.openedOk() && juce::PNGImageFormat().writeImageToStream (img, os);
@@ -21112,6 +22384,25 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
             }
             else
                 std::printf ("editor-shot: cutsplice result file not readable%c", 10);
+        }
+        if (withSlices)
+        {
+            // Slice 4c: SLICE on, wait for the detection, one hand marker, the Export slices button.
+            panel.setSliceModeForTest (true);
+            for (int w = 0; w < 2000 && ! panel.onsetsReadyForTest(); ++w)
+            {
+                juce::Thread::sleep (10);
+                panel.tick();
+            }
+            if (shotSens >= 0)
+                panel.setSliceSensForTest ((double) shotSens / 100.0);
+            const int detected = (int) panel.slicesForTest().s.size();
+            panel.sliceLaneClickForTest (72000);
+            panel.sliceLaneClickForTest (150000);
+            std::printf ("editor-shot: slices ready=%d onsets=%d markers=%d -> %d after two hand markers, export enabled=%d '%s' at x %d w %d, sens enabled=%d%c",
+                         panel.onsetsReadyForTest() ? 1 : 0, panel.onsetCountForTest(), detected, (int) panel.slicesForTest().s.size(),
+                         panel.sliceExportEnabledForTest() ? 1 : 0, panel.sliceExportTextForTest().toRawUTF8(), panel.sliceExportBoundsForTest().getX(),
+                         panel.sliceExportBoundsForTest().getWidth(), panel.sliceSensEnabledForTest() ? 1 : 0, 10);
         }
         if (withAutoWarp)
         {
@@ -23069,6 +24360,68 @@ static void testMidiTempoMap (const juce::File& tmp)
 // MIDI export, end to end through the editor: re-parse both files with juce::MidiFile.
 // HSLINK_TEETH=MIDI_FIXED_120 (writer at 120 BPM), MIDI_SHIFT_HITS (hits one onset hop
 // late), NO_WARP_TAG (the warped WAV keeps the source tempo tag).
+// SPEC-9: the preview model is read back from the files buildMidiFiles wrote, no new analysis.
+// Teeth: HSLINK_TEETH_MIDI_PREVIEW=1 (env) selects mutant 1 of buildMidiPreview, which returns empty parts.
+static int independentNoteOns (const juce::File& f)
+{
+    juce::FileInputStream in (f);
+    juce::MidiFile mf;
+    int n = 0;
+    if (in.openedOk() && mf.readFrom (in))
+        for (int t = 0; t < mf.getNumTracks(); ++t)
+            for (int i = 0; i < mf.getTrack (t)->getNumEvents(); ++i)
+                if (mf.getTrack (t)->getEventPointer (i)->message.isNoteOn())
+                    ++n;
+    return n;
+}
+
+static void testMidiPreview (const juce::File& tmp)
+{
+    const auto base = tmp.getChildFile ("midipreview");
+    base.deleteRecursively();
+    base.createDirectory();
+    MidiBuildInputs in;
+    in.src = base.getChildFile ("take.wav");
+    check (collWriteWav (in.src, 4.0), "midipreview: source WAV written");
+    in.grid.bpm = 120.0;
+    in.grid.downbeatSec = 0.0;
+    in.srcBpm = 120.0;
+    in.hasTempo = true;
+    const auto built = buildMidiFiles (in, base.getChildFile ("out"));
+    check (built.err.isEmpty(), "midipreview: build ok");
+    // Teeth: HSLINK_TEETH_MIDI_PREVIEW=1 in the environment runs the whole test on the empty-preview mutant.
+    const int pvMutant = std::getenv ("HSLINK_TEETH_MIDI_PREVIEW") != nullptr ? 1 : 0;
+    const auto pv = buildMidiPreview (built, pvMutant);
+    int wantTotal = 0;
+    for (const auto& f : built.files())
+        wantTotal += independentNoteOns (f);
+    std::printf ("  files %d, parts %d, preview notes %d (independent count %d), length %.2f qn%c",
+                 built.files().size(), (int) pv.parts.size(), pv.totalNotes(), wantTotal, pv.lengthQn, 10);
+    for (const auto& p : pv.parts)
+        std::printf ("    %s: %d notes (%d kept), length %.2f qn, first pitch %d, last pitch %d%c", p.label.toRawUTF8(),
+                     p.totalNotes, (int) p.notes.size(), p.lengthQn, p.notes.empty() ? -1 : p.notes.front().pitch,
+                     p.notes.empty() ? -1 : p.notes.back().pitch, 10);
+    check ((int) pv.parts.size() == built.files().size(), "midipreview: one part per written file");
+    check (pv.totalNotes() > 0 && pv.totalNotes() == wantTotal, "midipreview: note count equals the files' own note-ons, over 0");
+    check (pv.lengthQn > 1.0, "midipreview: length over 1 quarter note on a 4 s take at 120 bpm (want about 8)");
+    bool melodySeen = false;
+    for (const auto& p : pv.parts)
+        if (p.label == "melody")
+        {
+            melodySeen = true;
+            check (p.totalNotes > 0 && ! p.notes.empty() && p.notes.front().pitch > 20 && p.notes.front().lengthQn > 0.0,
+                   "midipreview: melody part has notes with a real pitch and length");
+        }
+    check (melodySeen, "midipreview: the tonal fixture gives a melody part");
+    // missing and unset files give empty parts, never a crash
+    MidiBuildResult gone;
+    gone.hits = base.getChildFile ("nope_hits.mid");
+    const auto pg = buildMidiPreview (gone);
+    check (pg.parts.size() == 1 && pg.totalNotes() == 0, "midipreview: a missing file gives one empty part");
+    check (buildMidiPreview (MidiBuildResult()).parts.empty(), "midipreview: nothing built gives no parts");
+    base.deleteRecursively();
+}
+
 static void testMidiExport (const juce::File& tmp)
 {
     using P = HotStepLinkProcessor;
@@ -23199,9 +24552,64 @@ static void testMidiExport (const juce::File& tmp)
             ed->runRefreshForTest();
             ed->selectTakeForTest (takes[0].name);
             ed->runRefreshForTest();
+            ed->midiPreviewMutantForTest = std::getenv ("HSLINK_TEETH_MIDI_PREVIEW") != nullptr ? 1 : 0;
             ed->exportMidiForTest();
             ed->runRefreshForTest();
-            const auto tf = ed->lastMidiTempoForTest(), hf = ed->lastMidiHitsForTest();
+            const auto tf = ed->lastMidiTempoForTest(), hf = ed->lastMidiHitsForTest(); // the export files, before the picker rebuilds into temp
+            // SPEC-9 picker note view: what it shows is the file content of the build that export wrote,
+            // counted again here straight from the files (independent of buildMidiPreview).
+            {
+                auto& mp = ed->midiPickerForTest();
+                auto countFiles = [&ed]
+                {
+                    int n = 0;
+                    for (const auto& path : ed->lastMidiFilesForTest())
+                        n += independentNoteOns (juce::File (path));
+                    return n;
+                };
+                auto partNotes = [&mp] (const char* label)
+                {
+                    for (const auto& part : mp.getPreview().parts)
+                        if (part.label == label)
+                            return part.totalNotes;
+                    return -1;
+                };
+                const int want = countFiles();
+                std::printf ("  picker preview after export: %d files, parts %d, notes shown %d, notes in files %d, hits part %d (want 16), view length %.2f qn%c",
+                             ed->lastMidiFilesForTest().size(), (int) mp.getPreview().parts.size(), mp.getPreview().totalNotes(), want,
+                             partNotes ("hits"), mp.getPreview().lengthQn, 10);
+                check (want >= 16 && mp.getPreview().totalNotes() == want,
+                       "midiexport: picker preview note count equals the notes in the written files");
+                check (partNotes ("hits") == 16, "midiexport: picker preview shows the 16 clicks as hits");
+                check (mp.getPreview().lengthQn > 1.0, "midiexport: picker preview spans the take");
+                // Opening the picker shows the same result without a second build (same settings).
+                const auto filesBefore = ed->lastMidiFilesForTest();
+                ed->setMidiPickerOpenForTest (true);
+                check (ed->lastMidiFilesForTest() == filesBefore && mp.getPreview().totalNotes() == want,
+                       "midiexport: opening the picker with the same settings does not rebuild");
+                // Switching Drums off rebuilds the preview (and the chip's files) without the hits part.
+                mp.drumsButton.setToggleState (false, juce::dontSendNotification);
+                mp.drumsButton.onClick();
+                const int after = countFiles();
+                std::printf ("  picker preview, drums off: notes shown %d, notes in files %d, hits part %d (want -1)%c",
+                             mp.getPreview().totalNotes(), after, partNotes ("hits"), 10);
+                bool hitsFileLeft = false;
+                for (const auto& path : ed->lastMidiFilesForTest())
+                    hitsFileLeft = hitsFileLeft || path.endsWith ("_hits.mid");
+                std::printf ("  picker, drums off: chip files %d (was %d), hits file still listed %d (want 0)%c",
+                             ed->lastMidiFilesForTest().size(), filesBefore.size(), (int) hitsFileLeft, 10);
+                check (partNotes ("hits") == -1 && mp.getPreview().totalNotes() == after && after < want
+                           && ! hitsFileLeft && ed->lastMidiFilesForTest() != filesBefore,
+                       "midiexport: picker preview follows the Drums toggle and matches the files");
+                for (const auto& path : ed->lastMidiFilesForTest()) // my own unique temp build folder only
+                {
+                    const auto dir = juce::File (path).getParentDirectory();
+                    if (dir.getParentDirectory().getFileName() == "HOTSTEP_LINK_midi")
+                        dir.deleteRecursively();
+                }
+                mp.drumsButton.setToggleState (true, juce::dontSendNotification);
+                ed->setMidiPickerOpenForTest (false);
+            }
             juce::MidiFile tm, hm;
             const bool okT = tf.existsAsFile() && readMidi (tf, tm);
             const bool okH = hf.existsAsFile() && readMidi (hf, hm);
@@ -24988,7 +26396,7 @@ static void testTakeLoop (const juce::File& tmp)
         }
         std::printf ("  7 panel %d x %d, loop set=%d: %d areas (%d take the mouse, %d buttons or boxes), overlapping pairs=%d (want 0; largest %d square px; first '%s'), outside the panel=%d (want 0), empty outside the parked set=%d (want 0), buttons under 48 x 24=%d (want 0)%c",
                      size.x, size.y, (int) panel.hasLoopForTest(), (int) areas.size(), hit, buttons, overlaps, worstOverlap, firstPair.toRawUTF8(), outside, empty, small, 10);
-        ck (panel.hasLoopForTest() && areas.size() == 70 && hit == 49 && buttons == 45 /* ec2d116 dropped the grid bpm - and + buttons: -2 areas, both buttons. metronome: +1 area (Click), a button.  readouts2: +2 label areas (grid offset, warp marker line), not buttons. Reverse: +1 area, a button.  F1 level row: +10 areas (4 labels, 4 boxes, Normalize, peak), 5 of them buttons or boxes. gap round 1: +2 label areas (Res, tempo BPM), not buttons. R4 undo/redo: +2 areas, both buttons. R4 quantize labels: +2 areas (To, Strength), not buttons. R3 quantize row: +4 areas, all buttons or boxes. R1b grid row: +10 areas (label, Set, earlier, later, bpm -, bpm field, bpm +, half, double, reset), 9 of them buttons or boxes */ && overlaps == 0 && outside == 0 && empty == 0 && small == 0,
+        ck (panel.hasLoopForTest() && areas.size() == 77 && hit == 56 && buttons == 52 /* slice by grid: +2 areas (By beat, By bar), both hit, both buttons. Before it: 75, 54, 50. */ /* slice 4c: +4 areas (SLICE, its sensitivity box, WAV only, Export slices), all hit, all buttons or boxes. Before it: 71, 50, 46.  */ /* ec2d116 dropped the grid bpm - and + buttons: -2 areas, both buttons. metronome: +1 area (Click), a button.  readouts2: +2 label areas (grid offset, warp marker line), not buttons. Reverse: +1 area, a button.  F1 level row: +10 areas (4 labels, 4 boxes, Normalize, peak), 5 of them buttons or boxes. gap round 1: +2 label areas (Res, tempo BPM), not buttons. R4 undo/redo: +2 areas, both buttons. R4 quantize labels: +2 areas (To, Strength), not buttons. R3 quantize row: +4 areas, all buttons or boxes. R1b grid row: +10 areas (label, Set, earlier, later, bpm -, bpm field, bpm +, half, double, reset), 9 of them buttons or boxes */ && overlaps == 0 && outside == 0 && empty == 0 && small == 0,
             size.x == 590 ? "7: no two areas overlap and none leaves the panel at 590 x 686" : "7: no two areas overlap and none leaves the panel at the measured minimum-window size");
         panel.close (false);
     }
@@ -26285,7 +27693,7 @@ static void testTakeSnap (const juce::File& tmp)
         }
         std::printf ("  7 panel %d x %d, snap row filled (note '%s', fits=%d): %d areas (%d take the mouse, %d buttons or boxes, %d of the snap row), overlapping pairs=%d (want 0; largest %d square px; first '%s'), outside the panel=%d (want 0), empty=%d (want 0), buttons under 48 x 24=%d (want 0)\n",
                      size.x, size.y, panel.noteTextForTest().toRawUTF8(), (int) panel.noteFitsForTest(), (int) areas.size(), hit, buttons, snapAreas, overlaps, worstOverlap, firstPair.toRawUTF8(), outside, empty, small);
-        ck (panel.noteTextForTest().isNotEmpty() && areas.size() == 70 && hit == 49 && buttons == 45 /* 3aab088 parked the note label (fits dropped). ec2d116 dropped the grid bpm - and + buttons: -2 areas, both buttons.  metronome: +1 area (Click), a button.  readouts2: +2 label areas (grid offset, warp marker line), not buttons. Reverse: +1 area, a button.  F1 level row: +10 areas, 5 buttons or boxes. gap round 1: +2 label areas (Res, tempo BPM), not buttons. R4 undo/redo: +2 areas, both buttons. R4 quantize labels: +2 areas (To, Strength), not buttons. R3 quantize row: +4 areas, all buttons or boxes. R1b grid row: +10 areas (label, Set, earlier, later, bpm -, bpm field, bpm +, half, double, reset), 9 of them buttons or boxes */ && snapAreas == 3 && overlaps == 0 && outside == 0 && empty == 0 && small == 0,
+        ck (panel.noteTextForTest().isNotEmpty() && areas.size() == 77 && hit == 56 && buttons == 52 /* slice by grid: +2 areas (By beat, By bar), both hit, both buttons. Before it: 75, 54, 50. */ /* slice 4c: +4 areas (SLICE, its sensitivity box, WAV only, Export slices), all hit, all buttons or boxes. Before it: 71, 50, 46.  */ /* 3aab088 parked the note label (fits dropped). ec2d116 dropped the grid bpm - and + buttons: -2 areas, both buttons.  metronome: +1 area (Click), a button.  readouts2: +2 label areas (grid offset, warp marker line), not buttons. Reverse: +1 area, a button.  F1 level row: +10 areas, 5 buttons or boxes. gap round 1: +2 label areas (Res, tempo BPM), not buttons. R4 undo/redo: +2 areas, both buttons. R4 quantize labels: +2 areas (To, Strength), not buttons. R3 quantize row: +4 areas, all buttons or boxes. R1b grid row: +10 areas (label, Set, earlier, later, bpm -, bpm field, bpm +, half, double, reset), 9 of them buttons or boxes */ && snapAreas == 3 && overlaps == 0 && outside == 0 && empty == 0 && small == 0,
             size.x == 590 ? "7: no two areas overlap and none leaves the panel at 590 x 686 with the snap row filled" : "7: no two areas overlap and none leaves the panel at the measured minimum-window size with the snap row filled");
         panel.close (false);
     }
@@ -26988,7 +28396,7 @@ static void testTakeGridEdit (const juce::File& tmp)
 // Take editor R2: loop bar body drag (real juce::MouseEvent down, drag, up on the panel),
 // the warp marker limit cue, and the grid row labels. Teeth (HSLINK_TEETH):
 // TB_NO_KEEP (mutLoopBodyNoKeep), TB_LIMIT_NEVER (mutWarpLimitNever), TB_NO_SNAP (mutLoopBodyNoSnap),
-// TB_STILL_WRITES (mutLoopBodyStillWrites).
+// TB_STILL_WRITES (mutLoopBodyStillWrites), TB_RATIO_NEVER (mutWarpRatioNever), TB_ADD_NOCUE (mutWarpAddNoCue).
 static void testTakeLoopBody (const juce::File& tmp)
 {
     std::printf ("Take loop body: bar drag keeps length, clamps, snaps, still click; warp limit cue; grid labels\n");
@@ -26998,7 +28406,7 @@ static void testTakeLoopBody (const juce::File& tmp)
     using namespace TakeEditorMath;
     using P = HotStepLinkProcessor;
     const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
-    testMutant = teethVar == "TB_NO_KEEP" ? mutLoopBodyNoKeep : teethVar == "TB_LIMIT_NEVER" ? mutWarpLimitNever : teethVar == "TB_NO_SNAP" ? mutLoopBodyNoSnap : teethVar == "TB_STILL_WRITES" ? mutLoopBodyStillWrites : mutNone;
+    testMutant = teethVar == "TB_NO_KEEP" ? mutLoopBodyNoKeep : teethVar == "TB_LIMIT_NEVER" ? mutWarpLimitNever : teethVar == "TB_NO_SNAP" ? mutLoopBodyNoSnap : teethVar == "TB_RATIO_NEVER" ? mutWarpRatioNever : teethVar == "TB_ADD_NOCUE" ? mutWarpAddNoCue : teethVar == "TB_STILL_WRITES" ? mutLoopBodyStillWrites : mutNone;
     std::printf ("  mutant=%d (0 = none)\n", testMutant.load());
     const bool savedMeasure = P::tempoMeasureEnabled.load();
     P::tempoMeasureEnabled = false;
@@ -27164,6 +28572,63 @@ static void testTakeLoopBody (const juce::File& tmp)
         }
         panel.close (false);
     }
+    // 5c. Card 5f6c3a3d round A: a segment dragged past the stretch range 0.5x..2x says so (pitch moves
+    // there). 8 s take at 48 kHz, 120 bpm, downbeat 0.25 s: markers 0, 12000, 108000, 204000, 300000, 384000;
+    // the bar segments are 96000 frames. Marker frames are read from the panel.
+    {
+        auto s = fresh();
+        auto& panel = *s->p;
+        panel.setWarpForTest (true);
+        panel.resized();
+        const auto m0 = panel.warpMarkersForTest();
+        ck (m0.size() >= 6, "5c: at least six markers (two anchors and four bar starts)");
+        if (m0.size() >= 6)
+        {
+            const auto base = m0[2].dstFrame;
+            const auto segLen = m0[3].dstFrame - m0[2].dstFrame;
+            // Inside the range: marker 2 moved 20000 frames left gives 0.79x and 1.21x. No cue.
+            panel.shotDragWarp (2, (double) (base - 20000) / sr, false);
+            std::printf ("  5c-a marker 2 -20000 frames (0.79x, 1.21x): limit marker %d text '%s'\n", panel.warpLimitMarkerForTest(), panel.warpLimitTextForTest().toRawUTF8());
+            ck (panel.warpLimitMarkerForTest() == -1, "5c: a drag that keeps both segments inside 0.5x..2x sets no cue");
+            // Squeezed: marker 2 60000 frames left of where it started: segment 1..2 is 36000 over 96000 = 0.375x.
+            panel.shotDragWarp (2, (double) (base - 60000) / sr, false);
+            const auto t1 = panel.warpLimitTextForTest();
+            std::printf ("  5c-b marker 2 -60000 frames: seg 1..2 ratio %.3f, limit marker %d text '%s'\n", 36000.0 / (double) segLen, panel.warpLimitMarkerForTest(), t1.toRawUTF8());
+            ck (panel.warpLimitMarkerForTest() == 2 && t1.startsWith ("Stretch 0.") && t1.endsWith ("x: past 0.5x, pitch moves"), "5c: a segment squeezed to 0.375x names the 0.5x limit and sits on marker 2");
+            // Stretched: marker 3 to 246000: segment 2..3 is 198000 over 96000 = 2.0625x (segment 3..4 is 0.5625x, inside).
+            panel.shotDragWarp (3, 246000.0 / sr, false);
+            const auto t2 = panel.warpLimitTextForTest();
+            std::printf ("  5c-c marker 3 -> 246000: seg 2..3 ratio %.4f, limit marker %d text '%s'\n", 198000.0 / (double) segLen, panel.warpLimitMarkerForTest(), t2.toRawUTF8());
+            ck (panel.warpLimitMarkerForTest() == 3 && t2 == "Stretch 2.06x: past 2x, pitch moves", "5c: a segment stretched to 2.06x names the 2x limit and sits on marker 3");
+        }
+        panel.close (false);
+    }
+
+    // 5d. Card 5f6c3a3d round A: a marker add refused by the 64 frame gap says which neighbour.
+    {
+        auto s = fresh();
+        auto& panel = *s->p;
+        panel.setWarpForTest (true);
+        panel.resized();
+        if (panel.warpMarkersForTest().size() >= 5)
+        {
+            const auto before = panel.warpMarkersForTest().size();
+            const auto v = panel.viewForTest();
+            const double x = TakeEditorMath::xOfFrame (v, panel.warpMarkersForTest()[2].dstFrame); // on top of marker 2
+            const int at = panel.addWarpMarkerAtXForTest (x);
+            const auto t = panel.warpLimitTextForTest();
+            std::printf ("  5d add on marker 2: index %d (want -1), markers %zu -> %zu, limit marker %d text '%s'\n", at, before, panel.warpMarkersForTest().size(),
+                         panel.warpLimitMarkerForTest(), t.toRawUTF8());
+            ck (at == -1 && panel.warpMarkersForTest().size() == before, "5d: an add on top of a marker is refused");
+            ck (t.startsWith ("Marker not added: too close to ") && (t.endsWith ("previous marker") || t.endsWith ("next marker")) && panel.warpLimitMarkerForTest() >= 1,
+                "5d: the refused add names the neighbour that was too close");
+            // Apply warp keeps only S/E (c97e894): the button says so (the text before this round did not).
+            const auto wtip = panel.applyWarpTipForTest();
+            std::printf ("  5e Apply warp tooltip: '%s'%c", wtip.toRawUTF8(), 10);
+            ck (wtip.contains ("S/E") && wtip.contains ("outside them is left out"), "5e: the Apply warp tooltip says only the S/E section is kept");
+            panel.close (false);
+        }
+    }
     // 6. Grid row labels.
     {
         auto s = fresh();
@@ -27172,7 +28637,6 @@ static void testTakeLoopBody (const juce::File& tmp)
         ck (t == juce::StringArray { "< 1ms", "1ms >", "/2", "x2", "BPM" }, "6: grid row labels < 1ms, 1ms >, /2, x2, BPM (v5b GRID EDIT pad relabel)");
         s->p->close (false);
     }
-
     P::tempoMeasureEnabled = savedMeasure;
     testMutant = mutNone;
     d.deleteRecursively();
@@ -27733,6 +29197,18 @@ static void testNoTempoFit (const juce::File& tmp)
                "editor: a known host tempo, the standalone and the manual tempo are handed over as before (control, informational under teeth)");
     }
 
+    // 1b. Card e33233cb: the take fit tags use the same gated tempo as fit/warp.
+    {
+        HostSyncState s;
+        s.bpm = 120.0; s.bpmKnown = true; s.hostSyncActive = false;
+        const double off = HotStepLinkEditor::tagHostBpm (false, s, 111.0);
+        s.hostSyncActive = true;
+        const double on = HotStepLinkEditor::tagHostBpm (false, s, 111.0);
+        const double alone = HotStepLinkEditor::tagHostBpm (true, s, 93.7);
+        std::printf ("  tags: bpmKnown, stored 120, sync off: %.4f (want 0, as Warp); sync on: %.4f (want 120); standalone: %.4f (want 93.7)\n", off, on, alone);
+        check (off == 0.0, "tags: with host sync off the fit tags get no host tempo, as Warp");
+        check (on == 120.0 && alone == 93.7, "tags: sync on and standalone tempos unchanged (control)");
+    }
     // 2. The panel.
     struct Store
     {
@@ -28701,7 +30177,7 @@ static void testTakeFit (const juce::File& tmp)
         }
         std::printf ("  7 panel %d x %d, fit row filled, Stretch to fit lit=%d: %d areas (%d take the mouse, %d buttons or boxes, %d of the fit row), overlapping pairs=%d (want 0; largest %d square px; first '%s'), outside the panel=%d, empty=%d, buttons under 48 x 24=%d (want 0 each)\n",
                      size.x, size.y, (int) panel.stretchEnabledForTest(), (int) areas.size(), hit, buttons, fitAreas, overlaps, worstOverlap, firstPair.toRawUTF8(), outside, empty, small);
-        ck (panel.stretchEnabledForTest() && areas.size() == 70 && hit == 49 && buttons == 45 /* ec2d116 -2 areas, both buttons.  metronome: +1 area (Click), a button.  readouts2: +2 label areas (grid offset, warp marker line), not buttons. Reverse: +1 area, a button.  F1 level row: +10 areas, 5 buttons or boxes. gap round 1: +2 label areas (Res, tempo BPM), not buttons. R4 undo/redo: +2 areas, both buttons. R4 quantize labels: +2 areas (To, Strength), not buttons. R3 quantize row: +4 areas, all buttons or boxes. R1b grid row: +10 areas (label, Set, earlier, later, bpm -, bpm field, bpm +, half, double, reset), 9 of them buttons or boxes */ && fitAreas == 4 && overlaps == 0 && outside == 0 && empty == 0 && small == 0,
+        ck (panel.stretchEnabledForTest() && areas.size() == 77 && hit == 56 && buttons == 52 /* slice by grid: +2 areas (By beat, By bar), both hit, both buttons. Before it: 75, 54, 50. */ /* slice 4c: +4 areas (SLICE, its sensitivity box, WAV only, Export slices), all hit, all buttons or boxes. Before it: 71, 50, 46.  */ /* ec2d116 -2 areas, both buttons.  metronome: +1 area (Click), a button.  readouts2: +2 label areas (grid offset, warp marker line), not buttons. Reverse: +1 area, a button.  F1 level row: +10 areas, 5 buttons or boxes. gap round 1: +2 label areas (Res, tempo BPM), not buttons. R4 undo/redo: +2 areas, both buttons. R4 quantize labels: +2 areas (To, Strength), not buttons. R3 quantize row: +4 areas, all buttons or boxes. R1b grid row: +10 areas (label, Set, earlier, later, bpm -, bpm field, bpm +, half, double, reset), 9 of them buttons or boxes */ && fitAreas == 4 && overlaps == 0 && outside == 0 && empty == 0 && small == 0,
             size.x == 590 ? "7: no two areas overlap and none leaves the panel at 590 x 686 with the fit row filled" : "7: no two areas overlap and none leaves the panel at the measured minimum-window size with the fit row filled");
         if (size.x == 490)
         {
@@ -32853,7 +34329,35 @@ static void testServerUrlOverride()
         check (p.getSavedServerUrl() == saved, "typed URL is not saved while the override is active");
         check (p.getServerUrl() == ov, "override stays effective after typing");
     }
+    // rm-6f9d12f2d598: a non-loopback or malformed override is ignored (the key header never leaves the box).
+    {
+        const char* refused[] = { "http://evil.example:3001", "http://192.168.1.5:3001", "not a url", "http://h/path" };
+        int ign = 0;
+        for (auto* r : refused)
+        {
+            _putenv_s ("HSLINK_SERVER_URL", r);
+            HotStepLinkProcessor p;
+            p.setStateInformation (in.getData(), (int) in.getSize());
+            const bool ok = HotStepLinkProcessor::serverUrlOverride().isEmpty() && p.getServerUrl() == saved;
+            ign += ok ? 1 : 0;
+            std::printf ("    override '%s': effective '%s' %s\n", r, p.getServerUrl().toRawUTF8(), ok ? "ignored" : "HONOURED");
+        }
+        std::printf ("    non-loopback/malformed overrides ignored %d/%d\n", ign, (int) std::size (refused));
+        check (ign == (int) std::size (refused), "non-loopback or malformed HSLINK_SERVER_URL is ignored");
+    }
     _putenv_s ("HSLINK_SERVER_URL", "");
+    // rm-6f9d12f2d598: a relative HSLINK_SETTINGS_FILE is ignored (falls back to the default location).
+    {
+        const auto keep = juce::SystemStats::getEnvironmentVariable ("HSLINK_SETTINGS_FILE", {});
+        _putenv_s ("HSLINK_SETTINGS_FILE", "rel_dir/LINK.settings");
+        const auto f = HotStepLinkProcessor::keyStoreFile();
+        _putenv_s ("HSLINK_SETTINGS_FILE", keep.toRawUTF8());
+        const auto def = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+                             .getChildFile ("HOT-Step").getChildFile ("LINK.settings");
+        std::printf ("    relative settings path -> '%s'\n", f.getFullPathName().toRawUTF8());
+        check (f == def, "relative HSLINK_SETTINGS_FILE falls back to the default settings file");
+        check (HotStepLinkProcessor::keyStoreFile().getFullPathName() == keep, "settings redirect restored");
+    }
 }
 
 // v0.5.14 pure functions (pill, fit to bars, seed spread, guidance/steps JSON) and
@@ -34049,8 +35553,12 @@ static void testSettingsLock (const juce::File& tmp)
 
     // (a) Interleaved writers, 20 times: B (the helper) reads the file, then pauses 100 ms before
     //     it writes the flag; A saves a new key inside that pause. Both must be in the file after.
+    //     A waits up to 2000 ms here (test hook, card d8f4f55d): the 300 ms product timeout left
+    //     only 200 ms over B's pause, and a helper descheduled under CPU load could eat that.
+    //     Case (b) still runs at the real 300 ms.
     {
         const int kRuns = 20, kPauseMs = 100;
+        HotStepLinkProcessor::testSettingsLockTimeoutMs.store (2000);
         int interleaved = 0, aOk = 0, bOk = 0, lostKey = 0, lostFlag = 0, lostOther = 0, lostRuns = 0, selfEnded = 0;
         double waitMin = 1.0e9, waitMax = 0.0;
         for (int i = 0; i < kRuns; ++i)
@@ -34087,6 +35595,7 @@ static void testSettingsLock (const juce::File& tmp)
         check (aOk == kRuns && bOk == kRuns, "settingslock a: both writers report success every time");
         check (lostRuns == 0 && lostKey == 0 && lostFlag == 0 && lostOther == 0, "settingslock a: the key, the flag and the other keys are all in the file after both writers, 20 of 20");
         readDone.deleteFile();
+        HotStepLinkProcessor::testSettingsLockTimeoutMs.store (0);
     }
 
     // (b) The other process holds the lock for longer than the timeout: nothing is written.
@@ -34453,9 +35962,10 @@ static void testRefHintView (const juce::File& tmp)
 }
 
 // srclabel: the small label in the SOURCE waveform card header says only what is true.
-// No source = no label at all; recording = RECORDING; a source = CAPTURED (the code has
-// one source slot: a captured clip and a loaded file are not told apart).
-// Teeth HSLINK_TEETH=LABEL_ALWAYS_CAPTURED: the old code, CAPTURED with no source.
+// No source = no label at all; recording = RECORDING; a captured clip = CAPTURED; a file the
+// user picked or dropped = LOADED (row 08809973, one source slot, told apart by a flag).
+// Teeth HSLINK_TEETH=LABEL_ALWAYS_CAPTURED: the old code, CAPTURED with no source and for a
+// loaded file. Teeth HSLINK_TEETH=CAPTURE_KEEPS_FROM_FILE: a capture leaves the loaded flag set.
 static int slHeaderInk (SourceWaveView& v) // drawn pixels in the left 90 px of the 16 px header
 {
     const auto img = v.createComponentSnapshot (v.getLocalBounds(), true, 1.0f);
@@ -34471,7 +35981,10 @@ static void testSourceLabel (const juce::File& tmp)
 {
     const bool teeth = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "LABEL_ALWAYS_CAPTURED";
     SourceWaveView::testLabelAlwaysCaptured.store (teeth);
-    std::printf ("srclabel%s%c", teeth ? " (teeth LABEL_ALWAYS_CAPTURED: the old label)" : "", 10);
+    const bool teethKeep = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "CAPTURE_KEEPS_FROM_FILE";
+    HotStepLinkProcessor::testCaptureKeepsFromFile.store (teethKeep);
+    std::printf ("srclabel%s%s%c", teeth ? " (teeth LABEL_ALWAYS_CAPTURED: the old label)" : "",
+                 teethKeep ? " (teeth CAPTURE_KEEPS_FROM_FILE)" : "", 10);
     const auto dir = tmp.getChildFile ("srclabel");
     dir.createDirectory();
     const auto wav = dir.getChildFile ("src.wav");
@@ -34489,9 +36002,13 @@ static void testSourceLabel (const juce::File& tmp)
     {
         const auto none = SourceWaveView::headerLabelFor (false, false), rec = SourceWaveView::headerLabelFor (true, false),
                    recSrc = SourceWaveView::headerLabelFor (true, true), src = SourceWaveView::headerLabelFor (false, true);
-        std::printf ("  1 table: none '%s' | recording '%s' | recording over a source '%s' | source '%s'%c",
-                     none.toRawUTF8(), rec.toRawUTF8(), recSrc.toRawUTF8(), src.toRawUTF8(), 10);
+        const auto fileSrc = SourceWaveView::headerLabelFor (false, true, true), fileNone = SourceWaveView::headerLabelFor (false, false, true),
+                   fileRec = SourceWaveView::headerLabelFor (true, true, true);
+        std::printf ("  1 table: none '%s' | recording '%s' | recording over a source '%s' | source '%s' | loaded file '%s' | loaded flag with no source '%s' | recording over a loaded file '%s'%c",
+                     none.toRawUTF8(), rec.toRawUTF8(), recSrc.toRawUTF8(), src.toRawUTF8(), fileSrc.toRawUTF8(), fileNone.toRawUTF8(),
+                     fileRec.toRawUTF8(), 10);
         check (none.isEmpty() && rec == "RECORDING" && recSrc == "RECORDING" && src == "CAPTURED", "srclabel 1: label per state in the pure table");
+        check (fileSrc == "LOADED" && fileNone.isEmpty() && fileRec == "RECORDING", "srclabel 1: a loaded file reads LOADED; no source stays empty; recording wins");
     }
 
     // 2. The view alone: text and header pixels per state.
@@ -34507,11 +36024,16 @@ static void testSourceLabel (const juce::File& tmp)
         v.setSource (wav, 1.0, 120.0);
         const auto srcT = v.headerLabelForTest();
         const int srcInk = slHeaderInk (v);
+        v.setSource (wav, 1.0, 120.0, true); // the same clip, now told to be a loaded file: label only
+        const auto fileT = v.headerLabelForTest();
+        const int fileInk = slHeaderInk (v);
         v.setSource (juce::File(), 0.0, 0.0);
         const auto backT = v.headerLabelForTest();
         const int backInk = slHeaderInk (v);
-        std::printf ("  2 view: no source '%s' header px %d | recording '%s' header px %d | source '%s' header px %d | source cleared '%s' header px %d%c",
-                     noneT.toRawUTF8(), noneInk, recT.toRawUTF8(), recInk, srcT.toRawUTF8(), srcInk, backT.toRawUTF8(), backInk, 10);
+        std::printf ("  2 view: no source '%s' header px %d | recording '%s' header px %d | source '%s' header px %d | same clip as loaded file '%s' header px %d | source cleared '%s' header px %d%c",
+                     noneT.toRawUTF8(), noneInk, recT.toRawUTF8(), recInk, srcT.toRawUTF8(), srcInk, fileT.toRawUTF8(), fileInk,
+                     backT.toRawUTF8(), backInk, 10);
+        check (fileT == "LOADED" && fileInk >= 60, "srclabel 2: a source told to be a loaded file reads LOADED, drawn (60+ header pixels)");
         check (noneT.isEmpty() && noneInk == 0, "srclabel 2: no source = no label text and no header pixels");
         check (recT == "RECORDING" && recInk >= 60, "srclabel 2: recording reads RECORDING, drawn (60+ header pixels)");
         check (srcT == "CAPTURED" && srcInk >= 60, "srclabel 2: a source reads CAPTURED, drawn (60+ header pixels)");
@@ -34525,9 +36047,9 @@ static void testSourceLabel (const juce::File& tmp)
         f.deleteFile();
         _putenv_s ("HSLINK_SETTINGS_FILE", f.getFullPathName().toRawUTF8());
         check (HotStepLinkProcessor::keyStoreFile() == f && f.isAChildOf (tmp), "srclabel 3: the settings file under test is the scratch one");
-        juce::String firstT, firstSrc, loadT, loadSrc, capT, capSrc;
+        juce::String firstT, firstSrc, loadT, loadSrc, capT, capSrc, loadBtn, capBtn, reloadT;
         int firstInk = -1, loadInk = -1, capInk = -1;
-        bool got = false;
+        bool got = false, loadFlag = false, clearFlag = true, preFlag = false, capFlag = true, reloadFlag = false;
         {
             HotStepLinkProcessor p;
             auto ed = std::make_unique<HotStepLinkEditor> (p);
@@ -34541,12 +36063,18 @@ static void testSourceLabel (const juce::File& tmp)
             loadT = ed->sourceWaveForTest().headerLabelForTest();
             loadSrc = ed->sourceTextForTest();
             loadInk = slHeaderInk (ed->sourceWaveForTest());
+            loadBtn = ed->captureNowTextForTest();
+            loadFlag = p.sourceIsLoadedFile();
+            p.clearSource();
+            clearFlag = p.sourceIsLoadedFile();
         }
         {
             HotStepLinkProcessor p;
             FakePlayHead head;
             auto ed = std::make_unique<HotStepLinkEditor> (p);
             ed->refreshSourceForTest();
+            p.setSourceFile (wav); // a file is loaded first, then a real capture replaces it
+            preFlag = p.sourceIsLoadedFile();
             head.info.setBpm (120.0);
             head.info.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
             head.info.setIsLooping (true);
@@ -34559,16 +36087,30 @@ static void testSourceLabel (const juce::File& tmp)
             capT = ed->sourceWaveForTest().headerLabelForTest();
             capSrc = ed->sourceTextForTest();
             capInk = slHeaderInk (ed->sourceWaveForTest());
+            capBtn = ed->captureNowTextForTest();
+            capFlag = p.sourceIsLoadedFile();
+            p.setSourceFile (wav); // and a file loaded after the capture reads LOADED again
+            ed->refreshSourceForTest();
+            reloadT = ed->sourceWaveForTest().headerLabelForTest();
+            reloadFlag = p.sourceIsLoadedFile();
         }
-        std::printf ("  3 editor: first run label '%s' header px %d, source line '%s' | loaded file label '%s' header px %d, source line '%s' | capture done=%d label '%s' header px %d, source line '%s'%c",
+        std::printf ("  3 editor: first run label '%s' header px %d, source line '%s' | loaded file label '%s' header px %d, source line '%s', button '%s', flag %d, flag after clear %d | file then capture: flag before %d, done=%d label '%s' header px %d, source line '%s', button '%s', flag %d | file after capture: label '%s' flag %d%c",
                      firstT.toRawUTF8(), firstInk, firstSrc.toRawUTF8(), loadT.toRawUTF8(), loadInk, loadSrc.toRawUTF8(),
-                     got ? 1 : 0, capT.toRawUTF8(), capInk, capSrc.toRawUTF8(), 10);
+                     loadBtn.toRawUTF8(), loadFlag ? 1 : 0, clearFlag ? 1 : 0, preFlag ? 1 : 0,
+                     got ? 1 : 0, capT.toRawUTF8(), capInk, capSrc.toRawUTF8(), capBtn.toRawUTF8(), capFlag ? 1 : 0,
+                     reloadT.toRawUTF8(), reloadFlag ? 1 : 0, 10);
         check (firstSrc == "Source: none" && firstT.isEmpty() && firstInk == 0, "srclabel 3: true first run (Source: none) has no label and no header pixels");
-        check (loadSrc.startsWith ("Source: ready") && loadT == "CAPTURED" && loadInk >= 60, "srclabel 3: a loaded file reads CAPTURED as before (one source slot, not told apart)");
-        check (got && capSrc.startsWith ("Source: ready") && capT == "CAPTURED" && capInk >= 60, "srclabel 3: after a real capture the label reads CAPTURED");
+        check (loadSrc.startsWith ("Source: ready") && loadT == "LOADED" && loadInk >= 60 && loadFlag, "srclabel 3: a loaded file reads LOADED, drawn, and the processor says it is a loaded file");
+        check (loadBtn == "LOADED", "srclabel 3: the capture button readout says LOADED for a loaded file");
+        check (! clearFlag, "srclabel 3: clearSource drops the loaded-file flag");
+        check (preFlag && got && capSrc.startsWith ("Source: ready") && capT == "CAPTURED" && capInk >= 60 && ! capFlag,
+              "srclabel 3: a real capture after a loaded file reads CAPTURED and drops the flag");
+        check (capBtn.startsWith ("CAPTURED"), "srclabel 3: the capture button readout says CAPTURED after a capture");
+        check (reloadT == "LOADED" && reloadFlag, "srclabel 3: a file loaded after a capture reads LOADED again");
         _putenv_s ("HSLINK_SETTINGS_FILE", before.toRawUTF8());
     }
     SourceWaveView::testLabelAlwaysCaptured.store (false);
+    HotStepLinkProcessor::testCaptureKeepsFromFile.store (false);
 }
 
 static void testRefLock (const juce::File& tmp)
@@ -34785,6 +36327,7 @@ static void testKeyNote (const juce::File& tmp)
         ke.setText (text, false);
         if (ke.onTextChange != nullptr)
             ke.onTextChange(); // the editor's own handler
+        ed.flushKeySaveForTest(); // the typing pause: the debounced save runs
     };
     auto shown = [] (HotStepLinkEditor& ed)
     {
@@ -34964,6 +36507,86 @@ static juce::uint64 krHash (const juce::MemoryBlock& b) // FNV-1a 64
     for (size_t i = 0; i < b.getSize(); ++i)
         h = (h ^ (juce::uint8) b[i]) * 1099511628211ull;
     return h;
+}
+
+// Key field debounce: N keystrokes = at most 1 settings save, made after the typing pause
+// (flush), on focus loss or when the editor closes; the final key is what is stored.
+static void testKeyDebounce (const juce::File& tmp)
+{
+    std::printf ("Key debounce: typing the DAW key saves once, not per keystroke%c", 10);
+    HotStepLinkProcessor::testKeyAsideFails.store (false);
+    const auto before = juce::SystemStats::getEnvironmentVariable ("HSLINK_SETTINGS_FILE", {});
+    const auto dir = tmp.getChildFile ("keydebounce_store");
+    dir.createDirectory();
+    const auto f = dir.getChildFile ("LINK.settings");
+    _putenv_s ("HSLINK_SETTINGS_FILE", f.getFullPathName().toRawUTF8());
+    const bool scratch = HotStepLinkProcessor::keyStoreFile() == f && f.isAChildOf (tmp);
+    check (scratch, "keydebounce: the settings file under test is the scratch one");
+    if (! scratch)
+    {
+        _putenv_s ("HSLINK_SETTINGS_FILE", before.toRawUTF8());
+        return;
+    }
+    HotStepLinkProcessor::saveStoredKey ("DUMMY-START");
+    const juce::String full ("DUMMY-KEY-DEBOUNCE-0123456789");
+    auto typeAll = [&] (HotStepLinkEditor& ed, const juce::String& prefix)
+    {
+        auto& ke = ed.keyEditorForTest();
+        for (int i = 1; i <= full.length(); ++i)
+        {
+            ke.setText (prefix + full.substring (0, i), false);
+            if (ke.onTextChange != nullptr)
+                ke.onTextChange();
+        }
+    };
+    const int n = full.length();
+    {
+        // A. Typing then the pause (flush).
+        HotStepLinkProcessor p;
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        const int c0 = HotStepLinkProcessor::keySaveCallsForTest.load();
+        typeAll (*ed, "A-");
+        const int cTyped = HotStepLinkProcessor::keySaveCallsForTest.load() - c0;
+        const bool sessionKey = p.getDawKey() == "A-" + full;
+        ed->flushKeySaveForTest();
+        const int cFlushed = HotStepLinkProcessor::keySaveCallsForTest.load() - c0;
+        ed->flushKeySaveForTest(); // nothing pending: no second save
+        const int cAgain = HotStepLinkProcessor::keySaveCallsForTest.load() - c0;
+        const bool stored = HotStepLinkProcessor::loadStoredKey() == "A-" + full;
+        std::printf ("  A %d keystrokes: saves while typing=%d (want 0), after flush=%d (want 1), after a 2nd flush=%d (want 1), session key final=%d, stored key final=%d%c",
+                     n, cTyped, cFlushed, cAgain, sessionKey ? 1 : 0, stored ? 1 : 0, 10);
+        check (cTyped == 0 && cFlushed == 1 && cAgain == 1, "keydebounce A: N keystrokes then the pause = exactly 1 settings save");
+        check (sessionKey && stored, "keydebounce A: the final key is used at once and stored after the pause");
+    }
+    {
+        // B. Typing then the editor closes before the pause.
+        HotStepLinkProcessor p;
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        const int c0 = HotStepLinkProcessor::keySaveCallsForTest.load();
+        typeAll (*ed, "B-");
+        ed.reset();
+        const int c = HotStepLinkProcessor::keySaveCallsForTest.load() - c0;
+        const bool stored = HotStepLinkProcessor::loadStoredKey() == "B-" + full;
+        std::printf ("  B %d keystrokes then close: saves=%d (want 1), stored key final=%d%c", n, c, stored ? 1 : 0, 10);
+        check (c == 1 && stored, "keydebounce B: closing the editor saves the typed key once");
+    }
+    {
+        // C. A refused save is tried once, not on every later flush.
+        HotStepLinkProcessor p;
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        typeAll (*ed, "C-");
+        const int c0 = HotStepLinkProcessor::keySaveCallsForTest.load();
+        f.deleteFile();
+        f.createDirectory(); // the settings path is a folder: the save cannot be made
+        ed->flushKeySaveForTest();
+        ed->flushKeySaveForTest();
+        ed.reset();
+        const int c = HotStepLinkProcessor::keySaveCallsForTest.load() - c0;
+        f.deleteRecursively();
+        std::printf ("  C refused save: save calls over 2 flushes and close=%d (want 1)%c", c, 10);
+        check (c == 1, "keydebounce C: a failed save is tried once, not retried");
+    }
+    _putenv_s ("HSLINK_SETTINGS_FILE", before.toRawUTF8());
 }
 
 static void testKeyReveal (const juce::File& tmp)
@@ -35225,6 +36848,7 @@ static void testKeyReveal (const juce::File& tmp)
             ke.setText ("TESTKEY-5678", false);
             if (ke.onTextChange != nullptr)
                 ke.onTextChange();
+            ed->flushKeySaveForTest(); // the typing pause: the debounced save runs
             f.loadFileAsData (b3);
             const int c = HotStepLinkProcessor::keySaveCallsForTest.load() - c0;
             std::printf ("  8 control, a typed key: save calls=%d (want 1), file bytes changed=%d (want 1), hash %016llx%c", c, b3 != b2 ? 1 : 0, (unsigned long long) krHash (b3), 10);
@@ -36304,6 +37928,1171 @@ static void testDownbeatGate()
     std::printf ("    render start: low %g, high %g\n", rLow, rHigh);
     check (rLow == 0.0, "render: low confidence downbeat 0.120 leaves start at 0");
     check (std::abs (rHigh - 0.120) < 1.0e-12, "render: high confidence snaps to 0.120");
+    // Slice 1: lead-in frames so the downbeat sits on a bar line (120 bpm 4/4, 48 kHz:
+    // bar = 96000 frames). Teeth: HSLINK_TEETH=NO_DOWNBEAT_PAD reads the pad as 0.
+    const bool noPad = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "NO_DOWNBEAT_PAD";
+    struct PadCase { const char* name; double db, bpm; int bpb; double sr; juce::int64 want; };
+    const PadCase pads[] = {
+        { "pad: db 0.500 -> 72000 frames (1.5 s lead-in)", 0.500, 120.0, 4, 48000.0, 72000 },
+        { "pad: db 0.000 -> 0 (file unchanged)", 0.0, 120.0, 4, 48000.0, 0 },
+        { "pad: db 2.000 (on bar 2) -> 0", 2.000, 120.0, 4, 48000.0, 0 },
+        { "pad: db 2.500 -> 72000", 2.500, 120.0, 4, 48000.0, 72000 },
+        { "pad: db -0.250 -> 12000", -0.250, 120.0, 4, 48000.0, 12000 },
+        { "pad: db 0.300 at 100 bpm 3/4 44.1k -> 66150", 0.300, 100.0, 3, 44100.0, 66150 },
+        { "pad: db 0.0012 (measured on an on-grid take) -> 0", 0.0012, 120.0, 4, 48000.0, 0 },
+        { "pad: db 0.009 inside the 10 ms tolerance -> 0", 0.009, 120.0, 4, 48000.0, 0 },
+        { "pad: db -0.009 inside the 10 ms tolerance -> 0", -0.009, 120.0, 4, 48000.0, 0 },
+        { "pad: db 1.995 (5 ms before bar 2) -> 0", 1.995, 120.0, 4, 48000.0, 0 },
+        { "pad: db 0.011 just outside the tolerance -> 95472", 0.011, 120.0, 4, 48000.0, 95472 },
+        { "pad: bpm 0 -> 0", 0.500, 0.0, 4, 48000.0, 0 },
+        { "pad: NaN -> 0", std::numeric_limits<double>::quiet_NaN(), 120.0, 4, 48000.0, 0 },
+    };
+    for (const auto& c : pads)
+    {
+        const auto got = noPad ? (juce::int64) 0 : pickupPadFrames (c.db, c.bpm, c.bpb, c.sr);
+        std::printf ("    pad db %g bpm %g bpb %d sr %g -> %lld frames (want %lld)%c", c.db, c.bpm, c.bpb, c.sr,
+                     (long long) got, (long long) c.want, 10);
+        check (got == c.want, c.name);
+    }
+    // The point of the pad: the downbeat lands exactly on bar 1's line one bar in.
+    const auto p = noPad ? (juce::int64) 0 : pickupPadFrames (0.500, 120.0, 4, 48000.0);
+    std::printf ("    downbeat 0.500 s lands at frame %lld (bar line 96000)%c", (long long) (p + 24000), 10);
+    check (p + 24000 == 96000, "pad: downbeat 0.500 s lands on the bar line (24000 frames late without it)");
+}
+
+// Card 96f2fb35 slice 2: the take tag says where bar 1 sits ("db +500 ms") exactly when the drag
+// would pad the take (a gated downbeat that is off a bar line). Pure: TakeGrid::tempoTagOf.
+static void testDownbeatTag()
+{
+    std::printf ("downbeat tag (96f2fb35 slice 2)\n");
+    using Level = TempoMeasure::Level;
+    auto make = [] (Level lv, double bpm, double dbSec, double driftMs)
+    {
+        TempoMeasure::Result r;
+        r.valid = lv >= Level::medium;
+        r.bpm = bpm;
+        r.level = lv;
+        r.downbeatSec = dbSec;
+        r.driftMs = driftMs;
+        return r;
+    };
+    struct Case { const char* name; TempoMeasure::Result r; const char* want; int colour; };
+    const Case cases[] = {
+        { "tag: high, db 0.500 -> shows db +500 ms", make (Level::high, 120.0, 0.500, 3.0), "120.00 bpm  3 ms  db +500 ms", TakeGrid::TempoTag::green },
+        { "tag: medium, db 0.420 -> shows db +420 ms, amber", make (Level::medium, 100.0, 0.420, 12.0), "100.00 bpm  12 ms  db +420 ms", TakeGrid::TempoTag::amber },
+        { "tag: db 0 -> no db text", make (Level::high, 120.0, 0.0, 3.0), "120.00 bpm  3 ms", TakeGrid::TempoTag::green },
+        { "tag: db 0.0012 (measured on an on-grid take) -> no db text", make (Level::high, 120.0, 0.0012, 3.0), "120.00 bpm  3 ms", TakeGrid::TempoTag::green },
+        { "tag: db 1.995 (5 ms before bar 2, no pad) -> no db text", make (Level::high, 120.0, 1.995, 3.0), "120.00 bpm  3 ms", TakeGrid::TempoTag::green },
+        { "tag: db 2.000 (on bar 2) -> no db text", make (Level::high, 120.0, 2.000, 3.0), "120.00 bpm  3 ms", TakeGrid::TempoTag::green },
+        { "tag: low confidence -> no number and no db text", make (Level::low, 120.0, 0.500, 3.0), "tempo ?", TakeGrid::TempoTag::red },
+        { "tag: db beyond the longest grid downbeat -> no db text", make (Level::high, 120.0, 9999.0, 3.0), "120.00 bpm  3 ms", TakeGrid::TempoTag::green },
+    };
+    for (const auto& c : cases)
+    {
+        const auto tag = TakeGrid::tempoTagOf (HslinkTakeEntry::tempoMeasured, c.r);
+        std::printf ("    db %g level %d -> \"%s\" colour %d (want \"%s\")%c", c.r.downbeatSec, (int) c.r.level,
+                     tag.text.toRawUTF8(), tag.colour, c.want, 10);
+        check (tag.text == c.want && tag.colour == c.colour, c.name);
+    }
+    const auto est = TakeGrid::tempoTagOf (HslinkTakeEntry::tempoEstimated, make (Level::high, 120.0, 0.500, 3.0));
+    std::printf ("    estimated take -> \"%s\"%c", est.text.toRawUTF8(), 10);
+    check (! est.text.contains ("db"), "tag: an estimated take (not measured) never shows db");
+}
+
+// Card 96f2fb35 slice 1, end to end: a drum take whose first beat is at 0.5 s is measured, then
+// dragged out. The drag file must carry pickupPadFrames of silence ahead of the audio so the
+// downbeat sits on a bar line. Teeth: HSLINK_TEETH=NO_DOWNBEAT_PAD (drag hands out the take as is).
+static void testDownbeatPadCase (const juce::File& tmp, double beatOffset)
+{
+    using P = HotStepLinkProcessor;
+    const bool teeth = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "NO_DOWNBEAT_PAD";
+    const bool onGrid = beatOffset == 0.0; // the first beat is at 0: nothing to pad, the drag is the lasting file
+    std::printf ("downbeat pad export (96f2fb35 slice 1), first beat at %.3f s, mutant NO_DOWNBEAT_PAD=%d%c", beatOffset, teeth ? 1 : 0, 10);
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = true;
+    const auto d = tmp.getChildFile (onGrid ? "dbpad_test_grid" : "dbpad_test");
+    d.createDirectory();
+    auto readAll = [] (const juce::File& f, double& sr)
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (new juce::FileInputStream (f), true));
+        juce::AudioBuffer<float> b;
+        if (rd == nullptr)
+            return b;
+        sr = rd->sampleRate;
+        b.setSize ((int) rd->numChannels, (int) rd->lengthInSamples);
+        rd->read (&b, 0, b.getNumSamples(), 0, true, true);
+        return b;
+    };
+    const double seconds = 12.0;
+    const auto take = d.getChildFile ("dl").getChildFile ("take_dbpad.wav");
+    take.getParentDirectory().createDirectory();
+    auto x = TempoTest::render (TempoTest::drums (TempoTest::steadyBeats (120.0, beatOffset, seconds)), 48000.0, seconds);
+    juce::AudioBuffer<float> b (2, (int) x.size());
+    b.copyFrom (0, 0, x.data(), (int) x.size());
+    b.copyFrom (1, 0, x.data(), (int) x.size());
+    writeWav (take, b, 48000.0);
+    auto p = std::make_unique<P>();
+    p->setStableRoot (d.getChildFile ("stable"));
+    p->setCollectionRoot (d.getChildFile ("coll"));
+    DawJob j;
+    j.localId = 1;
+    j.request.caption = "downbeat pad";
+    j.request.expectedBackend = "sa3";
+    j.request.bpm = 120.0;
+    j.request.seed = 1;
+    j.request.durationS = seconds;
+    j.takeFiles.add (take);
+    j.takeSeeds.add (1);
+    p->registerTakeAndWait (j, 0);
+    p->waitTakeMeasureIdle();
+    const auto takes = p->getTakes();
+    if (takes.empty())
+    {
+        check (false, "dbpad: take listed");
+        P::tempoMeasureEnabled = savedMeasure;
+        return;
+    }
+    const auto& t = takes[0];
+    const double db = TempoResolve::downbeatOffsetToApply (t.tempo.downbeatSec, (double) t.tempo.level, TempoResolve::kDownbeatConfidence);
+    const auto want = TempoResolve::pickupPadFrames (db, t.tempo.bpm, DawJobRequest::kBeatsPerBar, 48000.0);
+    std::printf ("  measured: valid=%d bpm %.3f level %s downbeat %.4f s -> gated %.4f s, expected pad %lld frames%c",
+                 (int) t.tempo.valid, t.tempo.bpm, TempoMeasure::levelName (t.tempo.level), t.tempo.downbeatSec, db, (long long) want, 10);
+    if (onGrid)
+        check (t.tempo.valid && want == 0, "dbpad on-grid: a take that starts on the beat needs no lead-in");
+    else
+        check (t.tempo.valid && db > 0.1 && want > 0, "dbpad: the take measures with a confident downbeat that needs a pad");
+    auto ed = std::make_unique<HotStepLinkEditor> (*p);
+    ed->noDownbeatPadForTest = teeth;
+    ed->runRefreshForTest();
+    const auto drag = ed->dragFileForTest (t.name);
+    double sr = 0.0, sr0 = 0.0;
+    const auto got = readAll (drag, sr);
+    const auto orig = readAll (t.stable, sr0);
+    const int padGot = got.getNumSamples() - orig.getNumSamples();
+    double leadMax = 0.0, shiftDiff = 0.0;
+    for (int c = 0; c < juce::jmin (got.getNumChannels(), orig.getNumChannels()); ++c)
+    {
+        for (int i = 0; i < juce::jmin (padGot, got.getNumSamples()); ++i)
+            leadMax = juce::jmax (leadMax, (double) std::abs (got.getSample (c, i)));
+        for (int i = 0; padGot >= 0 && i < orig.getNumSamples(); ++i)
+            shiftDiff = juce::jmax (shiftDiff, (double) std::abs (got.getSample (c, i + padGot) - orig.getSample (c, i)));
+    }
+    std::printf ("  drag=%s (lasting=%d) frames %d vs original %d -> pad %d (want %lld); lead-in peak %.3g, shifted audio max diff %.3g%c",
+                 drag.getFileName().toRawUTF8(), drag == t.stable ? 1 : 0, got.getNumSamples(), orig.getNumSamples(), padGot, (long long) want,
+                 leadMax, shiftDiff, 10);
+    if (onGrid)
+        check (drag == t.stable, "dbpad on-grid: the drag file is the lasting file, unpadded");
+    else
+    {
+        check (drag != t.stable && padGot == (int) want, "dbpad: the drag file is the take with the expected lead-in frames");
+        check (padGot > 0 && leadMax == 0.0 && shiftDiff <= 1.0e-6, "dbpad: the lead-in is silent and the original audio follows unchanged");
+    }
+    check (t.stable.existsAsFile() && orig.getNumSamples() == (int) x.size(), "dbpad: the lasting take is untouched");
+    ed.reset();
+    p.reset();
+    P::tempoMeasureEnabled = savedMeasure;
+}
+
+// Card 96f2fb35 slice 3 (FIT): the same drag when Warp to host is in effect. The downbeat moves
+// with the stretch (120 to 100 bpm: 0.5 s becomes 0.6 s), so the pad is worked out for the
+// stretched downbeat at the stretched tempo, not for the original one.
+// Teeth: HSLINK_TEETH=NO_DOWNBEAT_PAD (no pad at all) and NO_DB_WARP_MAP (pad for the unstretched downbeat).
+static void testDownbeatPadWarp (const juce::File& tmp)
+{
+    using P = HotStepLinkProcessor;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    std::printf ("downbeat pad on a warped drag (96f2fb35 slice 3, FIT), mutant %s%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    // Pure: the map of a source time through the markers.
+    {
+        const std::vector<WarpMarkers::Marker> m { { 0, 0 }, { 480000, 576000 } }; // 10 s at 120 played at 100
+        struct C { double src, want; const char* what; };
+        const C cs[] = { { 0.5, 0.6, "inside, 120 to 100" }, { 0.0, 0.0, "at the first marker" }, { -0.04, -0.048, "before the first marker keeps the slope" },
+                         { 10.0, 12.0, "at the last marker" }, { 10.5, 12.6, "after the last marker keeps the slope" } };
+        for (const auto& c : cs)
+        {
+            const double got = WarpMarkers::mapSecToDst (m, c.src, 48000.0);
+            std::printf ("  mapSecToDst(%.3f) = %.6f want %.6f (%s)%c", c.src, got, c.want, c.what, 10);
+            check (std::abs (got - c.want) <= 1.0e-5, ("dbwarp map: " + juce::String (c.what)).toRawUTF8());
+        }
+        const std::vector<WarpMarkers::Marker> one { { 0, 0 } };
+        check (WarpMarkers::mapSecToDst (one, 0.5, 48000.0) == 0.5 && WarpMarkers::mapSecToDst (m, std::nan (""), 48000.0) != WarpMarkers::mapSecToDst (m, std::nan (""), 48000.0),
+               "dbwarp map: fewer than 2 markers leaves the time as it is, NaN stays NaN");
+    }
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = true;
+    const auto d = tmp.getChildFile ("dbpad_warp_test");
+    d.createDirectory();
+    auto readAll = [] (const juce::File& f, double& sr)
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (new juce::FileInputStream (f), true));
+        juce::AudioBuffer<float> b;
+        if (rd == nullptr)
+            return b;
+        sr = rd->sampleRate;
+        b.setSize ((int) rd->numChannels, (int) rd->lengthInSamples);
+        rd->read (&b, 0, b.getNumSamples(), 0, true, true);
+        return b;
+    };
+    const double seconds = 12.0, hostBpm = 100.0;
+    const auto take = d.getChildFile ("dl").getChildFile ("take_dbwarp.wav");
+    take.getParentDirectory().createDirectory();
+    auto x = TempoTest::render (TempoTest::drums (TempoTest::steadyBeats (120.0, 0.5, seconds)), 48000.0, seconds);
+    juce::AudioBuffer<float> b (2, (int) x.size());
+    b.copyFrom (0, 0, x.data(), (int) x.size());
+    b.copyFrom (1, 0, x.data(), (int) x.size());
+    writeWav (take, b, 48000.0);
+    auto p = std::make_unique<P>();
+    p->setStableRoot (d.getChildFile ("stable"));
+    p->setCollectionRoot (d.getChildFile ("coll"));
+    DawJob j;
+    j.localId = 1;
+    j.request.caption = "downbeat pad warp";
+    j.request.expectedBackend = "sa3";
+    j.request.bpm = 120.0;
+    j.request.seed = 1;
+    j.request.durationS = seconds;
+    j.takeFiles.add (take);
+    j.takeSeeds.add (1);
+    p->registerTakeAndWait (j, 0);
+    p->waitTakeMeasureIdle();
+    p->hostSync.bpm.store (hostBpm);
+    p->hostSync.timeSigNum.store (4);
+    p->hostSync.bpmKnown.store (true);
+    p->hostSync.hostSyncActive.store (true); // a real host session: Warp to host takes the host tempo
+    const auto takes = p->getTakes();
+    if (takes.empty())
+    {
+        check (false, "dbwarp: take listed");
+        P::tempoMeasureEnabled = savedMeasure;
+        return;
+    }
+    const auto& t = takes[0];
+    const double db = TempoResolve::downbeatOffsetToApply (t.tempo.downbeatSec, (double) t.tempo.level, TempoResolve::kDownbeatConfidence);
+    auto ed = std::make_unique<HotStepLinkEditor> (*p);
+    ed->noDownbeatPadForTest = teethVar == "NO_DOWNBEAT_PAD";
+    ed->noDownbeatWarpMapForTest = teethVar == "NO_DB_WARP_MAP";
+    ed->runRefreshForTest();
+    ed->selectTakeForTest (t.name);
+    ed->runRefreshForTest();
+    const bool opened = ed->openTakeEditorForTest();
+    auto& panel = ed->getTakeEditorForTest();
+    for (int i = 0; i < 1000 && opened && ! panel.peaksReadyForTest() && ! panel.peaksFailedForTest(); ++i)
+    {
+        juce::Thread::sleep (10);
+        ed->runRefreshForTest();
+    }
+    panel.setWarpForTest (true);
+    panel.clickWarpToHostForTest();
+    const auto markers = panel.warpMarkersForTest();
+    const double resultBpm = panel.warpResultBpm();
+    // The numbers the pad must come out at, from the closed form (not from the code under test):
+    // the downbeat moves by measured bpm / host bpm, the bar is 4 beats at the host tempo.
+    const double dbWarp = db * t.tempo.bpm / hostBpm;
+    const double barSec = 4.0 * 60.0 / hostBpm;
+    const double wantPadSec = barSec - std::fmod (dbWarp, barSec);
+    const double unmappedPadSec = barSec - std::fmod (db, barSec);
+    double sr = 0.0, sr0 = 0.0;
+    const auto drag = ed->dragFileForTest (t.name);
+    const auto got = readAll (drag, sr);
+    const auto src = readAll (t.stable, sr0);
+    const auto ref = TakeStretch::renderWarped (src, sr0, markers);
+    const int padGot = got.getNumSamples() - ref.getNumSamples();
+    double leadMax = 0.0, shiftDiff = 0.0;
+    for (int c = 0; c < juce::jmin (got.getNumChannels(), ref.getNumChannels()); ++c)
+    {
+        for (int i = 0; i < juce::jmin (padGot, got.getNumSamples()); ++i)
+            leadMax = juce::jmax (leadMax, (double) std::abs (got.getSample (c, i)));
+        for (int i = 0; padGot >= 0 && i < ref.getNumSamples(); ++i)
+            shiftDiff = juce::jmax (shiftDiff, (double) std::abs (got.getSample (c, i + padGot) - ref.getSample (c, i)));
+    }
+    // The first drum hit of the dragged file: it must sit on a bar line of the host tempo.
+    double firstHit = -1.0, peak = 0.0;
+    for (int i = 0; i < got.getNumSamples(); ++i)
+        peak = juce::jmax (peak, (double) std::abs (got.getSample (0, i)));
+    for (int i = 0; i < got.getNumSamples() && peak > 0.0; ++i)
+        if (std::abs (got.getSample (0, i)) > 0.2 * peak) { firstHit = (double) i / sr; break; }
+    const double hitInBars = firstHit / barSec;
+    std::printf ("  measured bpm %.3f downbeat %.4f s level %s -> gated %.4f s; warp: %d markers, result %.3f bpm; stretched downbeat %.4f s (closed form)%c",
+                 t.tempo.bpm, t.tempo.downbeatSec, TempoMeasure::levelName (t.tempo.level), db, (int) markers.size(), resultBpm, dbWarp, 10);
+    std::printf ("  drag=%s frames %d vs warped render %d -> pad %d = %.4f s (want %.4f s; the unstretched downbeat would pad %.4f s); lead-in peak %.3g, "
+                 "audio after it max diff %.3g; first hit at %.4f s = %.4f bars of %.3f s%c",
+                 drag.getFileName().toRawUTF8(), got.getNumSamples(), ref.getNumSamples(), padGot, (double) padGot / sr, wantPadSec, unmappedPadSec,
+                 leadMax, shiftDiff, firstHit, hitInBars, barSec, 10);
+    check (opened && db > 0.1 && std::abs (resultBpm - hostBpm) < 0.01 && WarpMarkers::movedCount (markers) > 0,
+           "dbwarp: the take measures a confident downbeat and Warp to host warps it to 100 bpm");
+    check (std::abs (unmappedPadSec - wantPadSec) > 0.05, "dbwarp: the stretched and the unstretched downbeat need pads at least 50 ms apart (the case can tell them apart)");
+    check (padGot > 0 && std::abs ((double) padGot - wantPadSec * sr) <= 2.0, "dbwarp: the lead-in is the pad for the stretched downbeat at the host tempo (within 2 frames)");
+    check (padGot > 0 && leadMax == 0.0 && shiftDiff <= 1.0e-6, "dbwarp: the lead-in is silent and the warped render follows unchanged");
+    check (firstHit > 0.0 && std::abs (hitInBars - std::round (hitInBars)) * barSec <= 0.012, "dbwarp: the first drum hit of the dragged file is on a bar line of the host tempo (within 12 ms)");
+    check (t.stable.existsAsFile() && src.getNumSamples() == (int) x.size(), "dbwarp: the lasting take is untouched");
+    ed.reset();
+    p.reset();
+    P::tempoMeasureEnabled = savedMeasure;
+}
+
+// Card 96f2fb35, the DAW drag and the db tag at a related pulse (3:2): a take named 88bpm whose
+// estimate locked onto 132 with a downbeat 0.2 s off beat 1. The drag must pad for the bar of 88
+// (2.727 s) from the rephased downbeat, not for the bar of 132 (1.818 s) from the estimate's.
+// The real measurer runs on a real drum take at 88 first (its own downbeat is the reference), then
+// the 132 estimate is stored over it (storeTakeTempoForTest) with that take's real onsets.
+// Teeth: HSLINK_TEETH=DRAG_GRID_MEASURED (the drag and the tag take the estimate's own grid, the code before).
+static void testDownbeatPad32 (const juce::File& tmp)
+{
+    using P = HotStepLinkProcessor;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    TempoResolve::testDragGridMutant = teethVar == "DRAG_GRID_MEASURED" ? 1 : 0;
+    std::printf ("downbeat pad at a 3:2 estimate (96f2fb35), mutant %s%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    // Pure: which grid the drag and the tag take.
+    {
+        auto mk = [] (double bpm, double db, TempoMeasure::Level lv)
+        {
+            TempoMeasure::Result r;
+            r.valid = lv >= TempoMeasure::Level::medium;
+            r.level = lv;
+            r.bpm = bpm;
+            r.downbeatSec = db;
+            r.driftMs = 3.0;
+            return r;
+        };
+        struct C { const char* what; double est, db; const char* name; double host; TempoMeasure::Level lv; bool related; double bpm; };
+        const C cs[] = {
+            { "132 on a file name 88 (3:2)", 132.0, 0.45, "t_88bpm.wav", 0.0, TempoMeasure::Level::high, true, 88.0 },
+            { "176 on a host of 88 (2:1)", 176.0, 0.45, "t.wav", 88.0, TempoMeasure::Level::high, true, 88.0 },
+            { "88.4 on a file name 88 (1:1: the estimate's own)", 88.4, 0.45, "t_88bpm.wav", 0.0, TempoMeasure::Level::high, false, 88.4 },
+            { "120 on a file name 88 (no relation: the estimate's own)", 120.0, 0.45, "t_88bpm.wav", 0.0, TempoMeasure::Level::high, false, 120.0 },
+            { "132, no file name or host (the estimate is the grid)", 132.0, 0.45, "t.wav", 0.0, TempoMeasure::Level::high, false, 132.0 },
+            { "132 on 88 but only a low measurement", 132.0, 0.45, "t_88bpm.wav", 0.0, TempoMeasure::Level::low, false, 132.0 },
+        };
+        for (const auto& c : cs)
+        {
+            const auto m = mk (c.est, c.db, c.lv);
+            const auto g = TempoResolve::dragGridOf (m, TempoResolve::resolve (m, c.name, c.host));
+            std::printf ("  dragGridOf: %s -> bpm %.2f related %d (want %.2f, %d)%c", c.what, g.bpm, (int) g.related, c.bpm, (int) c.related, 10);
+            check (g.related == c.related && std::abs (g.bpm - c.bpm) < 1.0e-9, (juce::String ("dragGridOf: ") + c.what).toRawUTF8());
+        }
+    }
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = true;
+    const auto d = tmp.getChildFile ("dbpad_32_test");
+    d.createDirectory();
+    auto readAll = [] (const juce::File& f, double& sr)
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (new juce::FileInputStream (f), true));
+        juce::AudioBuffer<float> b;
+        if (rd == nullptr)
+            return b;
+        sr = rd->sampleRate;
+        b.setSize ((int) rd->numChannels, (int) rd->lengthInSamples);
+        rd->read (&b, 0, b.getNumSamples(), 0, true, true);
+        return b;
+    };
+    const double seconds = 14.0, bpm = 88.0, beat = 60.0 / bpm, barSec = 4.0 * beat, trueDb = 0.25;
+    std::vector<TempoTest::Hit> hits;
+    for (int k = 0; trueDb + beat * (double) k < seconds - 1.0; ++k)
+    {
+        const double t = trueDb + beat * (double) k;
+        hits.push_back ({ t, TempoTest::kick, (k % 4) == 0 ? 1.0f : ((k % 4) == 2 ? 0.7f : 0.0f) });
+        if ((k % 4) == 1 || (k % 4) == 3)
+            hits.push_back ({ t, TempoTest::snare, 0.6f });
+        hits.push_back ({ t + beat * 0.5, TempoTest::hat, 0.3f });
+    }
+    const auto take = d.getChildFile ("dl").getChildFile ("take_dbpad32_88bpm.wav");
+    take.getParentDirectory().createDirectory();
+    auto x = TempoTest::render (hits, 48000.0, seconds);
+    juce::AudioBuffer<float> b (2, (int) x.size());
+    b.copyFrom (0, 0, x.data(), (int) x.size());
+    b.copyFrom (1, 0, x.data(), (int) x.size());
+    writeWav (take, b, 48000.0);
+    auto p = std::make_unique<P>();
+    p->setStableRoot (d.getChildFile ("stable"));
+    p->setCollectionRoot (d.getChildFile ("coll"));
+    DawJob j;
+    j.localId = 1;
+    j.request.caption = "downbeat pad 32";
+    j.request.expectedBackend = "sa3";
+    j.request.bpm = 88.0;
+    j.request.seed = 1;
+    j.request.durationS = seconds;
+    j.takeFiles.add (take);
+    j.takeSeeds.add (1);
+    p->registerTakeAndWait (j, 0);
+    p->waitTakeMeasureIdle();
+    auto takes = p->getTakes();
+    if (takes.empty())
+    {
+        check (false, "dbpad32: take listed");
+        P::tempoMeasureEnabled = savedMeasure;
+        TempoResolve::testDragGridMutant = 0;
+        return;
+    }
+    const auto real = takes[0].tempo; // the real measurer at 88: the reference
+    // The estimate locks onto 132 with a downbeat 0.2 s after beat 1 (inside half a beat of 88: 0.34 s).
+    auto forced = real;
+    forced.valid = true;
+    forced.level = TempoMeasure::Level::high;
+    forced.bpm = 132.0;
+    forced.downbeatSec = real.downbeatSec + 0.2;
+    p->storeTakeTempoForTest (takes[0].temp, forced);
+    takes = p->getTakes();
+    const auto& t = takes[0];
+    const double db88 = TempoResolve::downbeatOffsetToApply (real.downbeatSec, (double) real.level, TempoResolve::kDownbeatConfidence);
+    const auto wantPad88 = TempoResolve::pickupPadFrames (db88, 88.0, DawJobRequest::kBeatsPerBar, 48000.0);
+    const double db132 = TempoResolve::downbeatOffsetToApply (forced.downbeatSec, (double) forced.level, TempoResolve::kDownbeatConfidence);
+    const auto padOld = TempoResolve::pickupPadFrames (db132, 132.0, DawJobRequest::kBeatsPerBar, 48000.0);
+    std::printf ("  real measure at 88: bpm %.3f level %s downbeat %.4f s; forced estimate 132 at %.4f s; resolved %.2f bpm (%s) downbeat %.4f s%c",
+                 real.bpm, TempoMeasure::levelName (real.level), real.downbeatSec, forced.downbeatSec, t.resolvedTempo.bpm,
+                 TempoResolve::sourceName (t.resolvedTempo.source), t.resolvedTempo.downbeatSec, 10);
+    std::printf ("  wanted pad %lld frames (%.4f s, bar of 88 = %.4f s); the estimate's own grid would pad %lld frames (%.4f s)%c",
+                 (long long) wantPad88, (double) wantPad88 / 48000.0, barSec, (long long) padOld, (double) padOld / 48000.0, 10);
+    check (real.valid && real.level >= TempoMeasure::Level::medium && std::abs (real.bpm - 88.0) < 1.0 && std::abs (real.downbeatSec - trueDb) < 0.03 && wantPad88 > 0,
+           "dbpad32 setup: the real measurer finds 88 bpm and a downbeat near 0.25 s that needs a pad");
+    check (t.resolvedTempo.source == TempoResolve::Source::fileName && std::abs (t.resolvedTempo.bpm - 88.0) < 1.0e-9
+               && std::abs (padOld - wantPad88) > 48000 / 4,
+           "dbpad32 setup: the take resolves to the file name's 88 and the estimate's own grid would pad at least 250 ms differently");
+    // The tag says where the drag puts bar 1.
+    const auto tag = TakeGrid::tempoTagOf (HslinkTakeEntry::tempoMeasured, t.tempo, t.resolvedTempo);
+    const auto wantTag = juce::String ("88.00 bpm (file)  db +") + juce::String (juce::roundToInt (db88 * 1000.0)) + " ms";
+    std::printf ("  tag \"%s\" (want about \"%s\")%c", tag.text.toRawUTF8(), wantTag.toRawUTF8(), 10);
+    {
+        const auto head = juce::String ("88.00 bpm (file)  db +");
+        const bool shape = tag.text.startsWith (head) && tag.text.endsWith (" ms");
+        const double shown = shape ? tag.text.fromFirstOccurrenceOf (head, false, false).getDoubleValue() : -1.0;
+        check (shape && std::abs (shown - db88 * 1000.0) <= 3.0, "dbpad32: the tag shows the rephased downbeat of the 88 grid, within 3 ms of the real one");
+    }
+    auto ed = std::make_unique<HotStepLinkEditor> (*p);
+    ed->runRefreshForTest();
+    const auto drag = ed->dragFileForTest (t.name);
+    double sr = 0.0, sr0 = 0.0;
+    const auto got = readAll (drag, sr);
+    const auto orig = readAll (t.stable, sr0);
+    const int padGot = got.getNumSamples() - orig.getNumSamples();
+    double leadMax = 0.0, shiftDiff = 0.0;
+    for (int c = 0; c < juce::jmin (got.getNumChannels(), orig.getNumChannels()); ++c)
+    {
+        for (int i = 0; i < juce::jmin (padGot, got.getNumSamples()); ++i)
+            leadMax = juce::jmax (leadMax, (double) std::abs (got.getSample (c, i)));
+        for (int i = 0; padGot >= 0 && i < orig.getNumSamples(); ++i)
+            shiftDiff = juce::jmax (shiftDiff, (double) std::abs (got.getSample (c, i + padGot) - orig.getSample (c, i)));
+    }
+    double firstHit = -1.0, peak = 0.0;
+    for (int i = 0; i < got.getNumSamples(); ++i)
+        peak = juce::jmax (peak, (double) std::abs (got.getSample (0, i)));
+    for (int i = 0; i < got.getNumSamples() && peak > 0.0; ++i)
+        if (std::abs (got.getSample (0, i)) > 0.2 * peak) { firstHit = (double) i / sr; break; }
+    const double hitInBars = firstHit / barSec;
+    std::printf ("  drag=%s frames %d vs original %d -> pad %d (want %lld within 480 frames = 10 ms); lead-in peak %.3g, audio after it max diff %.3g; "
+                 "first hit at %.4f s = %.4f bars of %.4f s (want a whole number)%c",
+                 drag.getFileName().toRawUTF8(), got.getNumSamples(), orig.getNumSamples(), padGot, (long long) wantPad88, leadMax, shiftDiff,
+                 firstHit, hitInBars, barSec, 10);
+    check (padGot > 0 && std::abs ((double) padGot - (double) wantPad88) <= 480.0, "dbpad32: the drag pads for the 88 bar from the rephased downbeat (within 10 ms)");
+    check (padGot > 0 && leadMax == 0.0 && shiftDiff <= 1.0e-6, "dbpad32: the lead-in is silent and the original audio follows unchanged");
+    check (firstHit > 0.0 && std::abs (hitInBars - std::round (hitInBars)) * barSec <= 0.012, "dbpad32: the first drum hit of the dragged file is on a bar line of 88 (within 12 ms)");
+    // The warped drag of the same take: the open editor warps it from its grid (88, the file name)
+    // to the host's 100, and the pad is worked out from the rephased downbeat carried through the
+    // markers (88 / 100 of it), at the bar of 100 (2.4 s). The estimate's own downbeat would pad
+    // 0.2 s * 0.88 = 0.176 s differently.
+    {
+        const double hostBpm = 100.0, hostBar = 4.0 * 60.0 / hostBpm;
+        p->hostSync.bpm.store (hostBpm);
+        p->hostSync.timeSigNum.store (4);
+        p->hostSync.bpmKnown.store (true);
+        p->hostSync.hostSyncActive.store (true);
+        ed->runRefreshForTest();
+        ed->selectTakeForTest (t.name);
+        ed->runRefreshForTest();
+        const bool opened = ed->openTakeEditorForTest();
+        auto& panel = ed->getTakeEditorForTest();
+        for (int i = 0; i < 1000 && opened && ! panel.peaksReadyForTest() && ! panel.peaksFailedForTest(); ++i)
+        {
+            juce::Thread::sleep (10);
+            ed->runRefreshForTest();
+        }
+        panel.setWarpForTest (true);
+        panel.clickWarpToHostForTest();
+        const auto markers = panel.warpMarkersForTest();
+        const double resultBpm = panel.warpResultBpm();
+        const double dbWarp = db88 * 88.0 / hostBpm;
+        const double wantPadSec = hostBar - std::fmod (dbWarp, hostBar);
+        const double oldPadSec = hostBar - std::fmod (db132 * 88.0 / hostBpm, hostBar);
+        const auto dragW = ed->dragFileForTest (t.name);
+        double srW = 0.0;
+        const auto gotW = readAll (dragW, srW);
+        const auto ref = TakeStretch::renderWarped (orig, sr0, markers);
+        const int padW = gotW.getNumSamples() - ref.getNumSamples();
+        double leadW = 0.0, diffW = 0.0;
+        for (int c = 0; c < juce::jmin (gotW.getNumChannels(), ref.getNumChannels()); ++c)
+        {
+            for (int i = 0; i < juce::jmin (padW, gotW.getNumSamples()); ++i)
+                leadW = juce::jmax (leadW, (double) std::abs (gotW.getSample (c, i)));
+            for (int i = 0; padW >= 0 && i < ref.getNumSamples(); ++i)
+                diffW = juce::jmax (diffW, (double) std::abs (gotW.getSample (c, i + padW) - ref.getSample (c, i)));
+        }
+        double hitW = -1.0, peakW = 0.0;
+        for (int i = 0; i < gotW.getNumSamples(); ++i)
+            peakW = juce::jmax (peakW, (double) std::abs (gotW.getSample (0, i)));
+        for (int i = 0; i < gotW.getNumSamples() && peakW > 0.0; ++i)
+            if (std::abs (gotW.getSample (0, i)) > 0.2 * peakW) { hitW = (double) i / srW; break; }
+        const double hitBarsW = hitW / hostBar;
+        std::printf ("  warped: %d markers, result %.3f bpm; stretched rephased downbeat %.4f s (closed form)%c", (int) markers.size(), resultBpm, dbWarp, 10);
+        std::printf ("  warped drag=%s frames %d vs warped render %d -> pad %d = %.4f s (want %.4f s; the estimate's own downbeat would pad %.4f s); "
+                     "lead-in peak %.3g, audio after it max diff %.3g; first hit at %.4f s = %.4f bars of %.3f s%c",
+                     dragW.getFileName().toRawUTF8(), gotW.getNumSamples(), ref.getNumSamples(), padW, (double) padW / srW, wantPadSec, oldPadSec,
+                     leadW, diffW, hitW, hitBarsW, hostBar, 10);
+        check (opened && std::abs (resultBpm - hostBpm) < 0.01 && WarpMarkers::movedCount (markers) > 0,
+               "dbpad32 warped: the open editor warps the take from 88 (the file name) to the host's 100");
+        check (std::abs (oldPadSec - wantPadSec) > 0.1, "dbpad32 warped: the estimate's own downbeat and the rephased one need pads at least 100 ms apart (the case can tell them apart)");
+        check (padW > 0 && std::abs ((double) padW - wantPadSec * srW) <= 480.0, "dbpad32 warped: the lead-in is the pad for the stretched rephased downbeat at the host tempo (within 10 ms)");
+        check (padW > 0 && leadW == 0.0 && diffW <= 1.0e-6, "dbpad32 warped: the lead-in is silent and the warped render follows unchanged");
+        check (hitW > 0.0 && std::abs (hitBarsW - std::round (hitBarsW)) * hostBar <= 0.015, "dbpad32 warped: the first drum hit of the dragged file is on a bar line of the host tempo (within 15 ms)");
+    }
+    ed.reset();
+    p.reset();
+    P::tempoMeasureEnabled = savedMeasure;
+    TempoResolve::testDragGridMutant = 0;
+}
+
+// Card 96f2fb35, a crop of a related take (a take named 88bpm, the estimate locked onto 132): the
+// derived take carries the measurement with no remeasure, and its resolved grid (88, with the
+// rephased downbeat) must move with the crop start like the estimate's own downbeat does. Before,
+// the resolved downbeat stayed at its source position, so the drag and the tag of the cropped
+// take padded from a beat 1 that is no longer where it was. Teeth: HSLINK_TEETH=CARRY_GRID_OLD.
+static void testDownbeatPad32Crop (const juce::File& tmp)
+{
+    using P = HotStepLinkProcessor;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    P::testCarryGridMutant = teethVar == "CARRY_GRID_OLD" ? 1 : 0;
+    std::printf ("crop of a take at a 3:2 estimate (96f2fb35), mutant %s%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = true;
+    const auto d = tmp.getChildFile ("dbpad_32_crop_test");
+    d.createDirectory();
+    auto readAll = [] (const juce::File& f, double& sr)
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (new juce::FileInputStream (f), true));
+        juce::AudioBuffer<float> b;
+        if (rd == nullptr)
+            return b;
+        sr = rd->sampleRate;
+        b.setSize ((int) rd->numChannels, (int) rd->lengthInSamples);
+        rd->read (&b, 0, b.getNumSamples(), 0, true, true);
+        return b;
+    };
+    const double seconds = 14.0, bpm = 88.0, beat = 60.0 / bpm, barSec = 4.0 * beat, trueDb = 0.25;
+    std::vector<TempoTest::Hit> hits;
+    for (int k = 0; trueDb + beat * (double) k < seconds - 1.0; ++k)
+    {
+        const double t = trueDb + beat * (double) k;
+        hits.push_back ({ t, TempoTest::kick, (k % 4) == 0 ? 1.0f : ((k % 4) == 2 ? 0.7f : 0.0f) });
+        if ((k % 4) == 1 || (k % 4) == 3)
+            hits.push_back ({ t, TempoTest::snare, 0.6f });
+        hits.push_back ({ t + beat * 0.5, TempoTest::hat, 0.3f });
+    }
+    const auto take = d.getChildFile ("dl").getChildFile ("take_dbpad32c_88bpm.wav");
+    take.getParentDirectory().createDirectory();
+    auto x = TempoTest::render (hits, 48000.0, seconds);
+    juce::AudioBuffer<float> b (2, (int) x.size());
+    b.copyFrom (0, 0, x.data(), (int) x.size());
+    b.copyFrom (1, 0, x.data(), (int) x.size());
+    writeWav (take, b, 48000.0);
+    auto p = std::make_unique<P>();
+    p->setStableRoot (d.getChildFile ("stable"));
+    p->setCollectionRoot (d.getChildFile ("coll"));
+    DawJob j;
+    j.localId = 1;
+    j.request.caption = "downbeat pad 32 crop";
+    j.request.expectedBackend = "sa3";
+    j.request.bpm = 88.0;
+    j.request.seed = 1;
+    j.request.durationS = seconds;
+    j.takeFiles.add (take);
+    j.takeSeeds.add (1);
+    p->registerTakeAndWait (j, 0);
+    p->waitTakeMeasureIdle();
+    auto takes = p->getTakes();
+    if (takes.empty())
+    {
+        check (false, "dbpad32 crop: take listed");
+        P::tempoMeasureEnabled = savedMeasure;
+        P::testCarryGridMutant = 0;
+        return;
+    }
+    const auto real = takes[0].tempo;
+    auto forced = real;
+    forced.valid = true;
+    forced.level = TempoMeasure::Level::high;
+    forced.bpm = 132.0;
+    forced.downbeatSec = real.downbeatSec + 0.2;
+    p->storeTakeTempoForTest (takes[0].temp, forced);
+    takes = p->getTakes();
+    const auto parent = takes[0];
+    // The crop: 56000 frames (1.1667 s) off the front, 1.1667 s is no whole number of beats of 88.
+    const juce::int64 cropStart = 56000;
+    const double shift = (double) cropStart / 48000.0;
+    TakeEdit::EditData crop;
+    crop.cropStart = cropStart;
+    crop.cropEnd = 48000 * 10;
+    const TakeEdit::EditOptions plain;
+    const auto cropName = P::editedTakeName (parent.name, crop, plain);
+    p->requestTakeEdit (parent.temp, crop, plain);
+    p->waitTakeEditIdle();
+    p->waitTakeMeasureIdle();
+    p->waitSaverIdle();
+    HslinkTakeEntry c;
+    for (const auto& t : p->getTakes())
+        if (t.name == cropName)
+            c = t;
+    // From the source's own numbers, not the code under test: the rephased downbeat (the estimate
+    // forced at 132 gave the take's own 88 grid) moved by the crop start and wrapped to one beat of 88.
+    double want = std::fmod (parent.resolvedTempo.downbeatSec - shift, beat);
+    if (want < 0.0)
+        want += beat;
+    const double wantStale = parent.resolvedTempo.downbeatSec;
+    const auto wantPad = TempoResolve::pickupPadFrames (want, 88.0, DawJobRequest::kBeatsPerBar, 48000.0);
+    const auto stalePad = TempoResolve::pickupPadFrames (wantStale, 88.0, DawJobRequest::kBeatsPerBar, 48000.0);
+    const auto tag = TakeGrid::tempoTagOf (c.tempoState, c.tempo, c.resolvedTempo);
+    std::printf ("  parent: resolved %.2f bpm (%s) downbeat %.4f s, estimate %.1f at %.4f s; crop %lld frames = %.4f s -> '%s' state %d, resolved %.2f bpm downbeat %.4f s "
+                 "(want %.4f s; the source position %.4f s), %d onsets (parent %d); tag \"%s\"%c",
+                 parent.resolvedTempo.bpm, TempoResolve::sourceName (parent.resolvedTempo.source), parent.resolvedTempo.downbeatSec, parent.tempo.bpm,
+                 parent.tempo.downbeatSec, (long long) cropStart, shift, cropName.toRawUTF8(), c.tempoState, c.resolvedTempo.bpm, c.resolvedTempo.downbeatSec,
+                 want, wantStale, (int) c.tempo.topOnsets.size(), (int) parent.tempo.topOnsets.size(), tag.text.toRawUTF8(), 10);
+    std::printf ("  wanted pad %lld frames (%.4f s); the source position would pad %lld frames (%.4f s)%c",
+                 (long long) wantPad, (double) wantPad / 48000.0, (long long) stalePad, (double) stalePad / 48000.0, 10);
+    check (c.tempoState == HslinkTakeEntry::tempoMeasured && std::abs (c.resolvedTempo.bpm - 88.0) < 1.0e-9 && parent.resolvedTempo.bpm == 88.0
+               && std::abs (parent.resolvedTempo.downbeatSec - real.downbeatSec) < 0.03 && std::abs (want - wantStale) > 0.15,
+           "dbpad32 crop: the cropped take carries the 88 grid and the crop moves its downbeat by at least 150 ms (the case can tell the two apart)");
+    check (std::abs (c.resolvedTempo.downbeatSec - want) <= 0.002, "dbpad32 crop: the resolved downbeat of the cropped take is the source's moved by the crop start (within 2 ms)");
+    {
+        const auto head = juce::String ("88.00 bpm (file)  db +");
+        const bool shape = tag.text.startsWith (head) && tag.text.endsWith (" ms");
+        const double shown = shape ? tag.text.fromFirstOccurrenceOf (head, false, false).getDoubleValue() : -1.0;
+        check (shape && std::abs (shown - want * 1000.0) <= 3.0, "dbpad32 crop: the tag of the cropped take shows the moved downbeat (within 3 ms)");
+    }
+    // The drag of the cropped take: its first drum hit must sit on a half beat line of 88 from the start.
+    auto ed = std::make_unique<HotStepLinkEditor> (*p);
+    ed->runRefreshForTest();
+    const auto drag = ed->dragFileForTest (c.name);
+    double sr = 0.0, sr0 = 0.0;
+    const auto got = readAll (drag, sr);
+    const auto orig = readAll (c.stable, sr0);
+    const int padGot = got.getNumSamples() - orig.getNumSamples();
+    auto firstHitOf = [] (const juce::AudioBuffer<float>& a, double rate)
+    {
+        double peak = 0.0;
+        for (int i = 0; i < a.getNumSamples(); ++i)
+            peak = juce::jmax (peak, (double) std::abs (a.getSample (0, i)));
+        for (int i = 0; i < a.getNumSamples() && peak > 0.0; ++i)
+            if (std::abs (a.getSample (0, i)) > 0.2 * peak)
+                return (double) i / rate;
+        return -1.0;
+    };
+    const double hitOrig = firstHitOf (orig, sr0), hitGot = firstHitOf (got, sr);
+    const double halfBeat = beat * 0.5, hitPos = hitGot / halfBeat;
+    std::printf ("  drag=%s frames %d vs cropped take %d -> pad %d (want %lld within 480 frames = 10 ms); first hit in the take at %.4f s, in the drag at %.4f s = %.4f half beats of %.4f s (want a whole number)%c",
+                 drag.getFileName().toRawUTF8(), got.getNumSamples(), orig.getNumSamples(), padGot, (long long) wantPad, hitOrig, hitGot, hitPos, halfBeat, 10);
+    check (padGot > 0 && std::abs ((double) padGot - (double) wantPad) <= 480.0, "dbpad32 crop: the drag pads the cropped take from the moved downbeat (within 10 ms)");
+    check (hitGot > 0.0 && std::abs (hitPos - std::round (hitPos)) * halfBeat <= 0.012, "dbpad32 crop: the first drum hit of the dragged cropped take is on a half beat line of 88 (within 12 ms)");
+    ed.reset();
+    p.reset();
+    P::tempoMeasureEnabled = savedMeasure;
+    P::testCarryGridMutant = 0;
+}
+
+// Card 96f2fb35, the same take (named 88bpm, the estimate locked onto 132) through Reverse and through
+// Cut / splice. Both carry the measurement with no remeasure and must move the grid with the audio:
+// Reverse mirrors it in the kept region (a source line at p plays at end - p), Cut / splice keeps the
+// left part and moves the right part earlier by the cut plus the crossfade. Before, both kept the
+// source position (a cut) or the crop start shift (Reverse), so the tag and the drag padded from a
+// beat 1 that was not where the audio put it. The drum hits of the source are the truth here: where
+// each lands in the result is known from its time in the source, and with the drag pad it must sit on
+// a half beat line of 88. Teeth: HSLINK_TEETH=EDIT_GRID_CROP_ONLY. Case 3 is a Cut / splice with a long
+// crossfade whose left tail holds the downbeat hit and whose right head holds a kick; teeth
+// HSLINK_TEETH=EDIT_XFADE_LEFT (the zone counts as the left part: the downbeat keeps its source phase).
+static void testDownbeatPad32Edits (const juce::File& tmp)
+{
+    using P = HotStepLinkProcessor;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    P::testCarryGridMutant = teethVar == "EDIT_GRID_CROP_ONLY" ? 2 : teethVar == "EDIT_XFADE_LEFT" ? 3 : 0;
+    std::printf ("reverse and cut / splice of a take at a 3:2 estimate (96f2fb35), mutant %s%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = true;
+    const auto d = tmp.getChildFile ("dbpad_32_edits_test");
+    d.createDirectory();
+    auto readAll = [] (const juce::File& f, double& sr)
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (new juce::FileInputStream (f), true));
+        juce::AudioBuffer<float> b;
+        if (rd == nullptr)
+            return b;
+        sr = rd->sampleRate;
+        b.setSize ((int) rd->numChannels, (int) rd->lengthInSamples);
+        rd->read (&b, 0, b.getNumSamples(), 0, true, true);
+        return b;
+    };
+    const double seconds = 14.0, bpm = 88.0, beat = 60.0 / bpm, halfBeat = beat * 0.5, trueDb = 0.25;
+    std::vector<TempoTest::Hit> hits;
+    for (int k = 0; trueDb + beat * (double) k < seconds - 1.0; ++k)
+    {
+        const double t = trueDb + beat * (double) k;
+        hits.push_back ({ t, TempoTest::kick, (k % 4) == 0 ? 1.0f : ((k % 4) == 2 ? 0.7f : 0.0f) });
+        if ((k % 4) == 1 || (k % 4) == 3)
+            hits.push_back ({ t, TempoTest::snare, 0.6f });
+        hits.push_back ({ t + beat * 0.5, TempoTest::hat, 0.3f });
+    }
+    const auto take = d.getChildFile ("dl").getChildFile ("take_dbpad32e_88bpm.wav");
+    take.getParentDirectory().createDirectory();
+    auto x = TempoTest::render (hits, 48000.0, seconds);
+    juce::AudioBuffer<float> b (2, (int) x.size());
+    b.copyFrom (0, 0, x.data(), (int) x.size());
+    b.copyFrom (1, 0, x.data(), (int) x.size());
+    writeWav (take, b, 48000.0);
+    auto p = std::make_unique<P>();
+    p->setStableRoot (d.getChildFile ("stable"));
+    p->setCollectionRoot (d.getChildFile ("coll"));
+    DawJob j;
+    j.localId = 1;
+    j.request.caption = "downbeat pad 32 edits";
+    j.request.expectedBackend = "sa3";
+    j.request.bpm = 88.0;
+    j.request.seed = 1;
+    j.request.durationS = seconds;
+    j.takeFiles.add (take);
+    j.takeSeeds.add (1);
+    p->registerTakeAndWait (j, 0);
+    p->waitTakeMeasureIdle();
+    auto takes = p->getTakes();
+    if (takes.empty())
+    {
+        check (false, "dbpad32 edits: take listed");
+        P::tempoMeasureEnabled = savedMeasure;
+        P::testCarryGridMutant = 0;
+        return;
+    }
+    const auto real = takes[0].tempo;
+    auto forced = real;
+    forced.valid = true;
+    forced.level = TempoMeasure::Level::high;
+    forced.bpm = 132.0;
+    forced.downbeatSec = real.downbeatSec + 0.2;
+    p->storeTakeTempoForTest (takes[0].temp, forced);
+    takes = p->getTakes();
+    const auto parent = takes[0];
+    auto wrapTo = [] (double v, double period)
+    {
+        v = std::fmod (v, period);
+        return v < 0.0 ? v + period : v;
+    };
+    // Apart on the half beat lines too (a phase error of exactly half a beat would not show there).
+    auto apartOnLines = [halfBeat] (double a, double bb)
+    {
+        const double e = std::fmod (std::abs (a - bb), halfBeat);
+        return juce::jmin (e, halfBeat - e);
+    };
+    auto runEdit = [&] (const TakeEdit::EditData& edit, const TakeEdit::EditOptions& opt)
+    {
+        const auto nm = P::editedTakeName (parent.name, edit, opt);
+        p->requestTakeEdit (parent.temp, edit, opt);
+        p->waitTakeEditIdle();
+        p->waitTakeMeasureIdle();
+        p->waitSaverIdle();
+        HslinkTakeEntry c;
+        for (const auto& t : p->getTakes())
+            if (t.name == nm)
+                c = t;
+        return c;
+    };
+    auto ed = std::make_unique<HotStepLinkEditor> (*p);
+    // The drag of an edited take: the pad it got, and how far the source hits that are inside the result
+    // are from a half beat line of 88 once the pad is on (the largest miss, seconds). mapHit gives the
+    // time of a source hit in the result, or a negative number when its audio is not in it.
+    auto dragOf = [&] (const HslinkTakeEntry& c, const std::function<double (double)>& mapHit, int& padGot, double& worstMiss, int& used, bool& leadSilent, double& diffAfter)
+    {
+        ed->runRefreshForTest();
+        const auto drag = ed->dragFileForTest (c.name);
+        double sr = 0.0, sr0 = 0.0;
+        const auto got = readAll (drag, sr);
+        const auto orig = readAll (c.stable, sr0);
+        padGot = got.getNumSamples() - orig.getNumSamples();
+        worstMiss = 0.0;
+        used = 0;
+        for (const auto& h : hits)
+        {
+            const double at = mapHit (h.t);
+            if (at < 0.0)
+                continue;
+            const double pos = (at + (double) padGot / 48000.0) / halfBeat;
+            worstMiss = juce::jmax (worstMiss, std::abs (pos - std::round (pos)) * halfBeat);
+            ++used;
+        }
+        double lead = 0.0;
+        diffAfter = 1.0e9;
+        if (padGot > 0 && got.getNumChannels() == orig.getNumChannels())
+        {
+            for (int i = 0; i < padGot; ++i)
+                lead = juce::jmax (lead, (double) std::abs (got.getSample (0, i)));
+            diffAfter = 0.0;
+            for (int i = 0; i < orig.getNumSamples(); ++i)
+                diffAfter = juce::jmax (diffAfter, (double) std::abs (got.getSample (0, padGot + i) - orig.getSample (0, i)));
+        }
+        leadSilent = padGot > 0 && lead == 0.0;
+    };
+    auto tagShows = [] (const HslinkTakeEntry& c, double wantSec)
+    {
+        const auto tag = TakeGrid::tempoTagOf (c.tempoState, c.tempo, c.resolvedTempo);
+        const auto head = juce::String ("88.00 bpm (file)  db +");
+        const bool shape = tag.text.startsWith (head) && tag.text.endsWith (" ms");
+        const double shown = shape ? tag.text.fromFirstOccurrenceOf (head, false, false).getDoubleValue() : -1.0;
+        return std::make_pair (shape && std::abs (shown - wantSec * 1000.0) <= 3.0, tag.text);
+    };
+    auto onsetsMatch = [] (const std::vector<TempoMeasure::Onset>& got, std::vector<double> want)
+    {
+        std::sort (want.begin(), want.end());
+        if (got.size() != want.size())
+            return false;
+        for (size_t i = 0; i < want.size(); ++i)
+            if (std::abs (got[i].sec - want[i]) > 1.0e-6)
+                return false;
+        return ! want.empty();
+    };
+
+    // 1. Reverse of the first 10.2146 s. A source line at p plays at end - p.
+    {
+        const juce::int64 endF = 490300;
+        const double endSec = (double) endF / 48000.0;
+        TakeEdit::EditData rev;
+        rev.cropStart = 0;
+        rev.cropEnd = endF;
+        rev.reverse = true;
+        const TakeEdit::EditOptions plain;
+        const auto c = runEdit (rev, plain);
+        const double want = wrapTo (endSec - parent.resolvedTempo.downbeatSec, beat);
+        const double wantEst = wrapTo (endSec - parent.tempo.downbeatSec, 60.0 / 132.0);
+        const double stale = parent.resolvedTempo.downbeatSec;
+        const auto wantPad = TempoResolve::pickupPadFrames (want, 88.0, DawJobRequest::kBeatsPerBar, 48000.0);
+        std::vector<double> wantOn;
+        for (const auto& o : parent.tempo.topOnsets)
+            if (o.sec >= 0.0 && o.sec <= endSec)
+                wantOn.push_back (endSec - o.sec);
+        int padGot = 0, used = 0;
+        double worst = 0.0, diffAfter = 0.0;
+        bool leadSilent = false;
+        dragOf (c, [endSec] (double t) { return t >= 1.0 && t <= endSec - 0.05 ? endSec - t : -1.0; }, padGot, worst, used, leadSilent, diffAfter);
+        const auto tagRes = tagShows (c, want);
+        std::printf ("  reverse of %lld frames (%.4f s) -> '%s' state %d, resolved %.2f bpm downbeat %.4f s (want %.4f s, the source %.4f s), estimate downbeat %.4f s (want %.4f s), "
+                     "%d onsets (parent %d, want %d); tag \"%s\"%c",
+                     (long long) endF, endSec, c.name.toRawUTF8(), c.tempoState, c.resolvedTempo.bpm, c.resolvedTempo.downbeatSec, want, stale, c.tempo.downbeatSec, wantEst,
+                     (int) c.tempo.topOnsets.size(), (int) parent.tempo.topOnsets.size(), (int) wantOn.size(), tagRes.second.toRawUTF8(), 10);
+        std::printf ("  drag pad %d frames (want %lld within 480 = 10 ms; the source position would pad %lld), lead-in silent %d, audio after it max diff %.2e; %d source hits mirrored, worst %.1f ms off a half beat line%c",
+                     padGot, (long long) wantPad,
+                     (long long) TempoResolve::pickupPadFrames (stale, 88.0, DawJobRequest::kBeatsPerBar, 48000.0), leadSilent ? 1 : 0, diffAfter, used, worst * 1000.0, 10);
+        check (c.tempoState == HslinkTakeEntry::tempoMeasured && std::abs (c.resolvedTempo.bpm - 88.0) < 1.0e-9 && apartOnLines (want, stale) >= 0.15,
+               "dbpad32 reverse: the reversed take carries the 88 grid and the mirror moves its downbeat at least 150 ms on a half beat line (the case can tell them apart)");
+        check (std::abs (c.resolvedTempo.downbeatSec - want) <= 0.002, "dbpad32 reverse: the resolved downbeat is the mirror of the source's, end minus downbeat wrapped to one beat (within 2 ms)");
+        check (std::abs (c.tempo.downbeatSec - wantEst) <= 0.002, "dbpad32 reverse: the estimate's downbeat is mirrored the same way (within 2 ms)");
+        check (tagRes.first, "dbpad32 reverse: the tag shows the mirrored downbeat (within 3 ms)");
+        check (onsetsMatch (c.tempo.topOnsets, wantOn), "dbpad32 reverse: the onsets are the source's inside the region, mirrored, in order");
+        check (padGot > 0 && std::abs ((double) padGot - (double) wantPad) <= 480.0 && leadSilent && diffAfter <= 1.0e-6,
+               "dbpad32 reverse: the drag pads from the mirrored downbeat (within 10 ms), silent lead-in, the reversed take unchanged after it");
+        check (used >= 10 && worst <= 0.012, "dbpad32 reverse: every source drum hit, where the reversal plays it, is on a half beat line of 88 in the drag (within 12 ms)");
+    }
+    // 2. Cut / splice of 73370 frames (1.5285 s, no whole number of beats) from 0.1 s on, a 5 ms crossfade.
+    // The first grid line (0.25 s) is inside the cut's reach, so the grid of the right part is the one.
+    {
+        const juce::int64 lsF = 4800, leF = lsF + 73370;
+        TakeEdit::EditData cut;
+        cut.loopStart = lsF;
+        cut.loopEnd = leF;
+        TakeEdit::EditOptions opt;
+        opt.cutSplice = true;
+        opt.fadeMs = 5.0;
+        const auto c = runEdit (cut, opt);
+        const double xs = 240.0 / 48000.0, lsSec = (double) lsF / 48000.0, leSec = (double) leF / 48000.0;
+        const double moved = (leSec - lsSec) + xs;
+        const double dbR = parent.resolvedTempo.downbeatSec, dbE = parent.tempo.downbeatSec;
+        auto wantOf = [&] (double db, double per) { return wrapTo (db < lsSec - xs ? db : db - moved, per); };
+        const double want = wantOf (dbR, beat), wantEst = wantOf (dbE, 60.0 / 132.0);
+        const auto wantPad = TempoResolve::pickupPadFrames (want, 88.0, DawJobRequest::kBeatsPerBar, 48000.0);
+        std::vector<double> wantOn;
+        for (const auto& o : parent.tempo.topOnsets)
+        {
+            if (o.sec < lsSec - xs)
+                wantOn.push_back (o.sec);
+            else if (o.sec >= leSec)
+                wantOn.push_back (o.sec - moved);
+        }
+        int padGot = 0, used = 0;
+        double worst = 0.0, diffAfter = 0.0;
+        bool leadSilent = false;
+        dragOf (c, [=] (double t) { return t >= leSec + xs ? t - moved : (t < lsSec - xs ? t : -1.0); }, padGot, worst, used, leadSilent, diffAfter);
+        const auto tagRes = tagShows (c, want);
+        std::printf ("  cut %lld..%lld frames (%.4f s out, crossfade %.1f ms, the right part %.4f s earlier) -> '%s' state %d, resolved %.2f bpm downbeat %.4f s (want %.4f s, the source %.4f s), "
+                     "estimate downbeat %.4f s (want %.4f s), %d onsets (parent %d, want %d); tag \"%s\"%c",
+                     (long long) lsF, (long long) leF, leSec - lsSec, xs * 1000.0, moved, c.name.toRawUTF8(), c.tempoState, c.resolvedTempo.bpm, c.resolvedTempo.downbeatSec, want, dbR,
+                     c.tempo.downbeatSec, wantEst, (int) c.tempo.topOnsets.size(), (int) parent.tempo.topOnsets.size(), (int) wantOn.size(), tagRes.second.toRawUTF8(), 10);
+        std::printf ("  drag pad %d frames (want %lld within 480 = 10 ms; the source position would pad %lld), lead-in silent %d, audio after it max diff %.2e; %d source hits in the result, worst %.1f ms off a half beat line%c",
+                     padGot, (long long) wantPad,
+                     (long long) TempoResolve::pickupPadFrames (dbR, 88.0, DawJobRequest::kBeatsPerBar, 48000.0), leadSilent ? 1 : 0, diffAfter, used, worst * 1000.0, 10);
+        check (c.tempoState == HslinkTakeEntry::tempoMeasured && std::abs (c.resolvedTempo.bpm - 88.0) < 1.0e-9 && dbR >= lsSec - xs && apartOnLines (want, dbR) >= 0.15,
+               "dbpad32 cut: the cut take carries the 88 grid, its first line is past the left part, and the move is at least 150 ms on a half beat line (the case can tell them apart)");
+        check (std::abs (c.resolvedTempo.downbeatSec - want) <= 0.002, "dbpad32 cut: the resolved downbeat is the right part's, moved by the cut plus the crossfade and wrapped to one beat (within 2 ms)");
+        check (std::abs (c.tempo.downbeatSec - wantEst) <= 0.002, "dbpad32 cut: the estimate's downbeat is moved the same way (within 2 ms)");
+        check (tagRes.first, "dbpad32 cut: the tag shows the moved downbeat (within 3 ms)");
+        check (onsetsMatch (c.tempo.topOnsets, wantOn), "dbpad32 cut: the onsets of the left part stay, those of the right part move with it, those in the cut go");
+        check (padGot > 0 && std::abs ((double) padGot - (double) wantPad) <= 480.0 && leadSilent && diffAfter <= 1.0e-6,
+               "dbpad32 cut: the drag pads from the moved downbeat (within 10 ms), silent lead-in, the cut take unchanged after it");
+        check (used >= 10 && worst <= 0.012, "dbpad32 cut: every source drum hit outside the cut and its crossfade, where it plays now, is on a half beat line of 88 in the drag (within 12 ms)");
+    }
+    // 3. Cut / splice with a 250 ms crossfade. Its left tail (0.22 to 0.47 s) holds the downbeat hit of the
+    // source (0.25 s): there is no whole beat of the left part, so the grid is the right part's. Its right head
+    // holds the strong kick of beat 5 (2.9773 s), 0.24 s into the head, which the crossfade plays at 0.46 s.
+    // The right part past the head is nearly the whole take: its hits must sit on the lines of the carried
+    // downbeat. The audio of the result tells where that kick really lands.
+    {
+        const double headHit = trueDb + 4.0 * beat;
+        const juce::int64 lsF = 22560, leF = (juce::int64) std::llround ((headHit - 0.24) * 48000.0);
+        TakeEdit::EditData cut;
+        cut.loopStart = lsF;
+        cut.loopEnd = leF;
+        TakeEdit::EditOptions opt;
+        opt.cutSplice = true;
+        opt.fadeMs = 250.0;
+        const auto c = runEdit (cut, opt);
+        const double xs = 12000.0 / 48000.0, lsSec = (double) lsF / 48000.0, leSec = (double) leF / 48000.0;
+        const double moved = (leSec - lsSec) + xs;
+        const double dbR = parent.resolvedTempo.downbeatSec, dbE = parent.tempo.downbeatSec;
+        auto wantOf = [&] (double db, double per) { return wrapTo (db < lsSec - xs ? db : db - moved, per); };
+        const double want = wantOf (dbR, beat), wantEst = wantOf (dbE, 60.0 / 132.0);
+        const double leftPhase = wrapTo (dbR, beat); // what the downbeat would stay at if the zone were the left part
+        const auto wantPad = TempoResolve::pickupPadFrames (want, 88.0, DawJobRequest::kBeatsPerBar, 48000.0);
+        std::vector<double> wantOn;
+        bool parentHasHead = false;
+        for (const auto& o : parent.tempo.topOnsets)
+        {
+            if (o.sec < lsSec - xs)
+                wantOn.push_back (o.sec);
+            else if (o.sec >= leSec)
+                wantOn.push_back (o.sec - moved);
+            if (std::abs (o.sec - headHit) <= 0.005)
+                parentHasHead = true;
+        }
+        int padGot = 0, used = 0;
+        double worst = 0.0, diffAfter = 0.0;
+        bool leadSilent = false;
+        dragOf (c, [=] (double t) { return t >= leSec + xs ? t - moved : (t < lsSec - xs ? t : -1.0); }, padGot, worst, used, leadSilent, diffAfter);
+        const auto tagRes = tagShows (c, want);
+        // Where the kick of the right head is in the result's audio: its first strong sample, from the source's own.
+        auto riseAt = [] (const float* a, int n, double loSec, double hiSec)
+        {
+            const int lo = juce::jmax (0, (int) (loSec * 48000.0)), hi = juce::jmin (n, (int) (hiSec * 48000.0));
+            float peak = 0.0f;
+            for (int i = lo; i < hi; ++i)
+                peak = juce::jmax (peak, std::abs (a[i]));
+            for (int i = lo; i < hi && peak > 0.0f; ++i)
+                if (std::abs (a[i]) >= 0.3f * peak)
+                    return (double) i / 48000.0;
+            return -1.0;
+        };
+        double srOut = 0.0;
+        const auto outBuf = readAll (c.stable, srOut);
+        const double srcRise = riseAt (x.data(), (int) x.size(), headHit - 0.004, headHit + 0.05);
+        const double outRise = outBuf.getNumSamples() > 0 ? riseAt (outBuf.getReadPointer (0), outBuf.getNumSamples(), headHit - moved - 0.004, headHit - moved + 0.05) : -1.0;
+        const double headOut = headHit - moved;
+        bool listedHead = false;
+        for (const auto& o : c.tempo.topOnsets)
+            if (std::abs (o.sec - headOut) <= 0.003)
+                listedHead = true;
+        std::printf ("  cut %lld..%lld frames, crossfade %.1f ms (zone %.4f..%.4f s holds the downbeat hit %.4f s; the head kick at %.4f s plays at %.4f s) -> resolved downbeat %.4f s "
+                     "(want %.4f s, the source %.4f s; kept as the left part's it would be %.4f s), estimate downbeat %.4f s (want %.4f s), %d onsets (want %d), head kick in the parent's onsets %d, in the result's %d; "
+                     "tag \"%s\"%c",
+                     (long long) lsF, (long long) leF, xs * 1000.0, lsSec - xs, lsSec, trueDb, headHit, headOut, c.resolvedTempo.downbeatSec, want, dbR, leftPhase, c.tempo.downbeatSec, wantEst,
+                     (int) c.tempo.topOnsets.size(), (int) wantOn.size(), (int) parentHasHead, (int) listedHead, tagRes.second.toRawUTF8(), 10);
+        std::printf ("  drag pad %d frames (want %lld within 480 = 10 ms; the left part's phase would pad %lld), lead-in silent %d, audio after it max diff %.2e; %d source hits in the right part, worst %.1f ms off a half beat line; "
+                     "head kick first strong sample in the source at %.4f s, in the result at %.4f s (want %.4f s within 1 ms)%c",
+                     padGot, (long long) wantPad, (long long) TempoResolve::pickupPadFrames (leftPhase, 88.0, DawJobRequest::kBeatsPerBar, 48000.0), leadSilent ? 1 : 0, diffAfter, used,
+                     worst * 1000.0, srcRise, outRise, srcRise - moved, 10);
+        check (c.tempoState == HslinkTakeEntry::tempoMeasured && std::abs (c.resolvedTempo.bpm - 88.0) < 1.0e-9 && dbR >= lsSec - xs && dbR < lsSec && apartOnLines (want, leftPhase) >= 0.1 && parentHasHead,
+               "dbpad32 xfade: the cut take carries the 88 grid, the downbeat is inside the crossfade zone, its right-part phase is at least 100 ms from its left-part phase on a half beat line, and the head kick is among the onsets (the case can tell them apart)");
+        check (std::abs (c.resolvedTempo.downbeatSec - want) <= 0.002, "dbpad32 xfade: the resolved downbeat of a downbeat inside the crossfade zone is the right part's phase (within 2 ms)");
+        check (std::abs (c.tempo.downbeatSec - wantEst) <= 0.002, "dbpad32 xfade: the estimate's downbeat takes the right part's phase the same way (within 2 ms)");
+        check (tagRes.first, "dbpad32 xfade: the tag shows the right part's phase (within 3 ms)");
+        check (onsetsMatch (c.tempo.topOnsets, wantOn) && listedHead, "dbpad32 xfade: the onsets past the cut move with it, the head kick (in the crossfade) is listed at the place the crossfade plays it");
+        check (padGot > 0 && std::abs ((double) padGot - (double) wantPad) <= 480.0 && leadSilent && diffAfter <= 1.0e-6,
+               "dbpad32 xfade: the drag pads from the right part's phase (within 10 ms), silent lead-in, the cut take unchanged after it");
+        check (used >= 10 && worst <= 0.012, "dbpad32 xfade: every source drum hit past the crossfade is on a half beat line of 88 in the drag (within 12 ms)");
+        check (srcRise > 0.0 && outRise > 0.0 && std::abs ((outRise - srcRise) + moved) <= 0.001, "dbpad32 xfade: the head kick's own audio is in the result where the right part's move puts it (within 1 ms)");
+    }
+    ed.reset();
+    p.reset();
+    P::tempoMeasureEnabled = savedMeasure;
+    P::testCarryGridMutant = 0;
+}
+
+// Card 96f2fb35, the warped drag with a Fit to bars tempo typed in the open editor. The take has no tempo in its
+// name and no host tempo at the start: its estimate locked onto 132 (a 3:2 pulse of the real 88) with a downbeat
+// 0.2 s off. The user types 88 into the Fit to bars field, the host runs at 100 and Warp to host stretches the
+// take from 88 to 100. The warped drag takes the grid of the typed 88 (rephased from the onsets, beat 1 at the
+// real downbeat), carried through the markers, and pads for the bar of 100. Without the typed tempo the drag would
+// pad from the estimate's own downbeat. The truth is the drum hits of the source: each strong kick (beat 1 of
+// each bar of 88) must sit on a bar line of the host once the markers have moved it and the pad is on.
+// Teeth: HSLINK_TEETH=FIT_BARS_DRAG_OLD (the warped drag ignores the typed tempo, the code before).
+static void testDownbeatPad32Fit (const juce::File& tmp)
+{
+    using P = HotStepLinkProcessor;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    std::printf ("warped drag with a typed Fit to bars at a 3:2 estimate (96f2fb35), mutant %s%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = true;
+    const auto d = tmp.getChildFile ("dbpad_32_fit_test");
+    d.createDirectory();
+    auto readAll = [] (const juce::File& f, double& sr)
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (new juce::FileInputStream (f), true));
+        juce::AudioBuffer<float> b;
+        if (rd == nullptr)
+            return b;
+        sr = rd->sampleRate;
+        b.setSize ((int) rd->numChannels, (int) rd->lengthInSamples);
+        rd->read (&b, 0, b.getNumSamples(), 0, true, true);
+        return b;
+    };
+    const double seconds = 14.0, bpm = 88.0, beat = 60.0 / bpm, trueDb = 0.25;
+    std::vector<TempoTest::Hit> hits;
+    std::vector<double> strong;
+    for (int k = 0; trueDb + beat * (double) k < seconds - 1.0; ++k)
+    {
+        const double t = trueDb + beat * (double) k;
+        hits.push_back ({ t, TempoTest::kick, (k % 4) == 0 ? 1.0f : ((k % 4) == 2 ? 0.7f : 0.0f) });
+        if ((k % 4) == 0)
+            strong.push_back (t);
+        if ((k % 4) == 1 || (k % 4) == 3)
+            hits.push_back ({ t, TempoTest::snare, 0.6f });
+        hits.push_back ({ t + beat * 0.5, TempoTest::hat, 0.3f });
+    }
+    const auto take = d.getChildFile ("dl").getChildFile ("take_dbpad32t.wav");
+    take.getParentDirectory().createDirectory();
+    auto x = TempoTest::render (hits, 48000.0, seconds);
+    juce::AudioBuffer<float> b (2, (int) x.size());
+    b.copyFrom (0, 0, x.data(), (int) x.size());
+    b.copyFrom (1, 0, x.data(), (int) x.size());
+    writeWav (take, b, 48000.0);
+    auto p = std::make_unique<P>();
+    p->setStableRoot (d.getChildFile ("stable"));
+    p->setCollectionRoot (d.getChildFile ("coll"));
+    DawJob j;
+    j.localId = 1;
+    j.request.caption = "downbeat pad 32 fit";
+    j.request.expectedBackend = "sa3";
+    j.request.bpm = 88.0;
+    j.request.seed = 1;
+    j.request.durationS = seconds;
+    j.takeFiles.add (take);
+    j.takeSeeds.add (1);
+    p->registerTakeAndWait (j, 0);
+    p->waitTakeMeasureIdle();
+    auto takes = p->getTakes();
+    if (takes.empty())
+    {
+        check (false, "dbpad32 fit: take listed");
+        P::tempoMeasureEnabled = savedMeasure;
+        return;
+    }
+    const auto real = takes[0].tempo;
+    auto forced = real;
+    forced.valid = true;
+    forced.level = TempoMeasure::Level::high;
+    forced.bpm = 132.0;
+    forced.downbeatSec = real.downbeatSec + 0.2;
+    p->storeTakeTempoForTest (takes[0].temp, forced);
+    takes = p->getTakes();
+    const auto t = takes[0];
+    const double db88 = TempoResolve::downbeatOffsetToApply (real.downbeatSec, (double) real.level, TempoResolve::kDownbeatConfidence);
+    const double db132 = TempoResolve::downbeatOffsetToApply (forced.downbeatSec, (double) forced.level, TempoResolve::kDownbeatConfidence);
+    const double hostBpm = 100.0, hostBar = 4.0 * 60.0 / hostBpm;
+    const double wantPadSec = hostBar - std::fmod (db88 * 88.0 / hostBpm, hostBar);
+    const double oldPadSec = hostBar - std::fmod (db132 * 88.0 / hostBpm, hostBar);
+    std::printf ("  real measure at 88: bpm %.3f level %s downbeat %.4f s; forced estimate 132 at %.4f s; the take resolves to %.2f bpm (%s)%c", real.bpm, TempoMeasure::levelName (real.level),
+                 real.downbeatSec, forced.downbeatSec, t.resolvedTempo.bpm, TempoResolve::sourceName (t.resolvedTempo.source), 10);
+    check (real.valid && real.level >= TempoMeasure::Level::medium && std::abs (real.bpm - 88.0) < 1.0 && std::abs (real.downbeatSec - trueDb) < 0.03
+               && t.resolvedTempo.source == TempoResolve::Source::measured && std::abs (t.resolvedTempo.bpm - 132.0) < 1.0e-9,
+           "dbpad32 fit setup: the real measurer finds 88 and a downbeat near 0.25 s, and with no file name or host tempo the take resolves to the estimate's 132");
+    check (std::abs (oldPadSec - wantPadSec) > 0.1, "dbpad32 fit setup: the estimate's own downbeat and the typed 88's need pads at least 100 ms apart (the case can tell them apart)");
+    p->hostSync.bpm.store (hostBpm);
+    p->hostSync.timeSigNum.store (4);
+    p->hostSync.bpmKnown.store (true);
+    p->hostSync.hostSyncActive.store (true);
+    auto ed = std::make_unique<HotStepLinkEditor> (*p);
+    ed->noFitBarsDragForTest = teethVar == "FIT_BARS_DRAG_OLD";
+    ed->runRefreshForTest();
+    ed->selectTakeForTest (t.name);
+    ed->runRefreshForTest();
+    const bool opened = ed->openTakeEditorForTest();
+    auto& panel = ed->getTakeEditorForTest();
+    for (int i = 0; i < 1000 && opened && ! panel.peaksReadyForTest() && ! panel.peaksFailedForTest(); ++i)
+    {
+        juce::Thread::sleep (10);
+        ed->runRefreshForTest();
+    }
+    panel.setFitBpmForTest ("88");
+    ed->runRefreshForTest(); // the live grid of the open editor follows the typed tempo
+    panel.setWarpForTest (true);
+    panel.clickWarpToHostForTest();
+    const auto markers = panel.warpMarkersForTest();
+    const double resultBpm = panel.warpResultBpm();
+    const auto dragW = ed->dragFileForTest (t.name);
+    double sr0 = 0.0, srW = 0.0;
+    const auto orig = readAll (t.stable, sr0);
+    const auto gotW = readAll (dragW, srW);
+    const auto ref = TakeStretch::renderWarped (orig, sr0, markers);
+    const int padW = gotW.getNumSamples() - ref.getNumSamples();
+    double leadW = 0.0, diffW = 1.0e9;
+    if (padW > 0 && gotW.getNumChannels() == ref.getNumChannels())
+    {
+        for (int i = 0; i < padW; ++i)
+            leadW = juce::jmax (leadW, (double) std::abs (gotW.getSample (0, i)));
+        diffW = 0.0;
+        for (int i = 0; i < ref.getNumSamples(); ++i)
+            diffW = juce::jmax (diffW, (double) std::abs (gotW.getSample (0, padW + i) - ref.getSample (0, i)));
+    }
+    // Each strong kick of the source, where the markers play it and the pad is on, against the bars of the host.
+    double worstBar = 0.0;
+    int nStrong = 0;
+    for (const auto s : strong)
+    {
+        if (s > seconds - 2.0)
+            continue;
+        const double at = WarpMarkers::mapSecToDst (markers, s, sr0) + (double) padW / srW;
+        const double bars = at / hostBar;
+        worstBar = juce::jmax (worstBar, std::abs (bars - std::round (bars)) * hostBar);
+        ++nStrong;
+    }
+    std::printf ("  typed Fit to bars 88, host %.0f: tempo field %.4f, %d markers, result %.3f bpm; warped drag=%s frames %d vs warped render %d -> pad %d = %.4f s (want %.4f s; "
+                 "without the typed tempo %.4f s); lead-in peak %.3g, audio after it max diff %.3g; %d strong kicks of the source, worst %.1f ms off a bar line of %.3f s%c",
+                 hostBpm, panel.getFitBpmForTest(), (int) markers.size(), resultBpm, dragW.getFileName().toRawUTF8(), gotW.getNumSamples(), ref.getNumSamples(), padW, (double) padW / srW,
+                 wantPadSec, oldPadSec, leadW, diffW, nStrong, worstBar * 1000.0, hostBar, 10);
+    check (opened && std::abs (panel.getFitBpmForTest() - 88.0) < 1.0e-9 && std::abs (resultBpm - hostBpm) < 0.01 && WarpMarkers::movedCount (markers) > 0,
+           "dbpad32 fit: the typed 88 is the tempo of the Fit to bars field and Warp to host stretches the take to the host's 100");
+    check (padW > 0 && std::abs ((double) padW - wantPadSec * srW) <= 480.0, "dbpad32 fit: the lead-in is the pad for the typed 88's rephased downbeat, stretched to the host tempo (within 10 ms)");
+    check (padW > 0 && leadW == 0.0 && diffW <= 1.0e-6, "dbpad32 fit: the lead-in is silent and the warped render follows unchanged");
+    check (nStrong >= 3 && worstBar <= 0.015, "dbpad32 fit: every strong kick of the source sits on a bar line of the host in the dragged file (within 15 ms)");
+    ed.reset();
+    p.reset();
+    P::tempoMeasureEnabled = savedMeasure;
+}
+
+static void testDownbeatPadExport (const juce::File& tmp)
+{
+    testDownbeatPadCase (tmp, 0.5);
+    testDownbeatPadCase (tmp, 0.0);
+    testDownbeatPadWarp (tmp);
+    testDownbeatPad32 (tmp);
+    testDownbeatPad32Crop (tmp);
+    testDownbeatPad32Edits (tmp);
+    testDownbeatPad32Fit (tmp);
 }
 
 static void testMoreLikeFits()
@@ -36678,6 +39467,1864 @@ static void testAutoGrid()
     WarpMarkers::testMutant.store (WarpMarkers::mutNone);
 }
 
+// The slice markers used by the takeslices test and the takestate round trip.
+static SliceMarkers::State sliceFixture()
+{
+    SliceMarkers::State st;
+    st.sens = 0.4;
+    st.s = { { 24000, false }, { 48000, true }, { 96000, false } };
+    st.suppressed = { 72000 };
+    return st;
+}
+
+// takeslices (row 57e25819, slice 3): the slice markers live in the take editor's undo
+// snapshot and are handed to the take on every committed step, on undo and redo, and on
+// close (Cancel puts back what was opened). Teeth (HSLINK_TEETH): SL_SNAP_NO_SLICES,
+// SL_NOT_STORED, SL_OPEN_WIPES_SLICES, SL_CANCEL_KEEPS.
+// Retroactive capture, slice 2: the tail fed by processBlock and grabLastBars, driven with a fake host.
+// The audio is a ramp (value = frame number since the start), so every frame of a grabbed file says
+// where it came from.
+static void testRetroCapture()
+{
+    using P = HotStepLinkProcessor;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    std::printf ("Retro capture: Listen, grab last bars, bar line, jump, stop (teeth: %s)%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    P::testTailMutant = teethVar == "TL_NO_ALIGN" ? 1 : teethVar == "TL_KEEPS_OLD" ? 2 : teethVar == "TL_STOPPED_FILLS" ? 3
+                      : teethVar == "TL_LISTEN_IGNORED" ? 4 : teethVar == "TL_START_ZERO" ? 5 : 0;
+
+    struct Rig
+    {
+        FakePlayHead ph;
+        P proc;
+        juce::AudioBuffer<float> buf;
+        juce::MidiBuffer midi;
+        long long n = 0;
+        double sr, bpm;
+        int blk;
+        Rig (double rate, int block, double tempo, bool withTempo = true) : buf (2, block), sr (rate), bpm (tempo), blk (block)
+        {
+            if (withTempo)
+                ph.info.setBpm (tempo);
+            ph.info.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+            ph.info.setIsPlaying (true);
+            proc.setPlayHead (&ph);
+            proc.prepareToPlay (rate, block);
+        }
+        // Plays from fromPpq to toPpq (quarter notes); the ramp carries on from the last frame.
+        void play (double fromPpq, double toPpq, float constant = -1.0f, bool ramp = true)
+        {
+            const double qFrames = sr * 60.0 / bpm;
+            const int blocks = (int) std::llround ((toPpq - fromPpq) * qFrames / blk);
+            for (int b = 0; b < blocks; ++b)
+            {
+                ph.info.setPpqPosition (fromPpq + (double) b * blk / qFrames);
+                for (int i = 0; i < blk; ++i)
+                {
+                    const float v = ramp ? (float) (n + i) : constant;
+                    buf.setSample (0, i, v);
+                    buf.setSample (1, i, v);
+                }
+                proc.processBlock (buf, midi);
+                if (ramp)
+                    n += blk;
+            }
+        }
+    };
+    auto readCh0 = [] (const juce::File& f, std::vector<float>& out, double& rate)
+    {
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (f));
+        if (rd == nullptr)
+            return false;
+        rate = rd->sampleRate;
+        juce::AudioBuffer<float> b ((int) rd->numChannels, (int) rd->lengthInSamples);
+        rd->read (&b, 0, (int) rd->lengthInSamples, 0, true, true);
+        out.assign (b.getReadPointer (0), b.getReadPointer (0) + b.getNumSamples());
+        return true;
+    };
+    // The file holds the ramp from frame `first` on; the resampler may delay it by a few frames.
+    // Returns the worst difference over every 997th frame after the best shift, and that shift.
+    auto rampError = [] (const std::vector<float>& v, double first, int& shift)
+    {
+        double bestErr = 1e30;
+        shift = 0;
+        for (int d = 0; d <= 4; ++d)
+        {
+            double e = 0.0;
+            for (size_t i = 64; i + 64 < v.size(); i += 997)
+                e = std::max (e, (double) std::abs ((double) v[i] - (first + (double) i - d)));
+            if (e < bestErr)
+            {
+                bestErr = e;
+                shift = d;
+            }
+        }
+        return bestErr;
+    };
+
+    // (a) Listen off: nothing is kept and a grab says why.
+    {
+        Rig r (48000.0, 480, 120.0);
+        r.play (0.0, 8.0);
+        const auto g = r.proc.grabLastBars (4);
+        std::printf ("  (a) Listen off, 8 quarters played: tail frames %lld (want 0), grab ok=%d reason '%s'\n",
+                     (long long) r.proc.tailWrittenForTest(), (int) g.ok, g.reason.toRawUTF8());
+        check (r.proc.tailWrittenForTest() == 0 && ! g.ok, "retrocapture (a): with Listen off the tail stays empty and a grab is refused");
+    }
+
+    // (b) Listen on, 21.5 quarters played at 120 bpm: the grab ends on the bar line before the playhead.
+    {
+        Rig r (48000.0, 480, 120.0);
+        r.proc.setListen (true);
+        r.play (0.0, 21.5);
+        const auto g = r.proc.grabLastBars (4);
+        std::vector<float> v;
+        double frate = 0.0;
+        const bool read = g.ok && readCh0 (r.proc.getSourceFile(), v, frate);
+        int shift = 0;
+        const double err = read ? rampError (v, 96000.0, shift) : 1e30;
+        std::printf ("  (b) tail %lld frames; grab ok=%d frames %lld (want 384000) wanted %lld startPpq %.6f (want 4) file %zu frames at %.0f Hz, ramp error %.4f after a shift of %d\n",
+                     (long long) r.proc.tailWrittenForTest(), (int) g.ok, (long long) g.frames, (long long) g.wanted, g.startPpq, v.size(), frate, err, shift);
+        check (g.ok && g.frames == 384000 && ! g.partial(), "retrocapture (b): 4 bars of 4/4 at 120 bpm are 384000 frames");
+        check (std::abs (g.startPpq - 4.0) < 1e-6, "retrocapture (b): the take starts on the bar line 4 bars before the last one passed");
+        check (read && v.size() == 384000 && frate == 48000.0, "retrocapture (b): the source file is 384000 frames at 48 kHz");
+        check (read && err < 0.5, "retrocapture (b): the file holds frames 96000 up, the audio of those 4 bars");
+        check (std::abs (r.proc.getSourceBpm() - 120.0) < 1e-9 && r.proc.sourceReady(), "retrocapture (b): the grab becomes the source at the host tempo");
+
+        // (e) transport stopped: the tail does not move, a second grab is the same take.
+        r.ph.info.setIsPlaying (false);
+        r.ph.info.setPpqPosition (21.5);
+        r.play (21.5, 23.5, -1.0f, false);
+        const auto g2 = r.proc.grabLastBars (4);
+        std::vector<float> v2;
+        const bool read2 = g2.ok && readCh0 (r.proc.getSourceFile(), v2, frate);
+        int shift2 = 0;
+        const double err2 = read2 ? rampError (v2, 96000.0, shift2) : 1e30;
+        std::printf ("  (e) stopped for 100 blocks of silence: grab ok=%d frames %lld (want 384000) startPpq %.6f ramp error %.4f\n",
+                     (int) g2.ok, (long long) g2.frames, g2.startPpq, err2);
+        check (g2.ok && g2.frames == 384000 && err2 < 0.5 && std::abs (g2.startPpq - 4.0) < 1e-6,
+               "retrocapture (e): a stopped transport adds nothing to the tail");
+    }
+
+    // (c) Only 5 quarters heard: a partial grab, from the start of the song to the last bar line.
+    {
+        Rig r (48000.0, 480, 120.0);
+        r.proc.setListen (true);
+        r.play (0.0, 5.0);
+        const auto g = r.proc.grabLastBars (4);
+        std::printf ("  (c) 5 quarters played: grab ok=%d frames %lld (want 96000) wanted %lld partial=%d startPpq %.6f (want 0)\n",
+                     (int) g.ok, (long long) g.frames, (long long) g.wanted, (int) g.partial(), g.startPpq);
+        check (g.ok && g.frames == 96000 && g.wanted == 384000 && g.partial() && std::abs (g.startPpq) < 1e-6,
+               "retrocapture (c): a short tail gives a partial grab that ends on the last bar line");
+    }
+
+    // (d) The host loops: the tail keeps only what came after the jump.
+    {
+        Rig r (48000.0, 480, 120.0);
+        r.proc.setListen (true);
+        r.play (0.0, 8.0);
+        r.play (0.0, 5.0);
+        const auto g = r.proc.grabLastBars (4);
+        std::vector<float> v;
+        double frate = 0.0;
+        const bool read = g.ok && readCh0 (r.proc.getSourceFile(), v, frate);
+        float lo = 1e30f;
+        for (size_t i = 8; i < v.size(); ++i) // the first frames are the resampler's warm-up, as in any capture
+            lo = std::min (lo, v[i]);
+        std::printf ("  (d) 8 quarters, loop wrap, 5 more: grab ok=%d frames %lld (want 96000) lowest sample %.1f (want >= 191996, the first frame after the wrap is 192000)\n",
+                     (int) g.ok, (long long) g.frames, (double) lo);
+        check (g.ok && g.frames == 96000 && read && lo >= 191996.0f, "retrocapture (d): a loop wrap empties the tail, so a grab never joins two places");
+    }
+
+    // (f) 44.1 kHz host: 4 bars are 352800 host frames, 384000 in the 48 kHz file.
+    {
+        Rig r (44100.0, 441, 120.0);
+        r.proc.setListen (true);
+        r.play (0.0, 21.5);
+        const auto g = r.proc.grabLastBars (4);
+        std::vector<float> v;
+        double frate = 0.0;
+        const bool read = g.ok && readCh0 (r.proc.getSourceFile(), v, frate);
+        std::printf ("  (f) 44.1 kHz host: grab frames %lld (want 352800), file %zu frames (want 384000) at %.0f Hz, startPpq %.6f (want 4)\n",
+                     (long long) g.frames, v.size(), frate, g.startPpq);
+        check (g.ok && g.frames == 352800 && read && v.size() == 384000 && std::abs (g.startPpq - 4.0) < 1e-6,
+               "retrocapture (f): a 44.1 kHz host gives 352800 frames, resampled to 384000 at 48 kHz");
+    }
+
+    // (g) No host tempo, and a capture already running.
+    {
+        Rig r (48000.0, 480, 120.0, false);
+        r.proc.setListen (true);
+        r.play (0.0, 8.0);
+        const auto g = r.proc.grabLastBars (4);
+        std::printf ("  (g) no host tempo: tail frames %lld (want 0) grab ok=%d reason '%s'\n", (long long) r.proc.tailWrittenForTest(), (int) g.ok, g.reason.toRawUTF8());
+        check (! g.ok && r.proc.tailWrittenForTest() == 0, "retrocapture (g): with no host tempo nothing is kept and a grab is refused");
+        Rig r2 (48000.0, 480, 120.0);
+        r2.proc.setListen (true);
+        r2.play (0.0, 8.0);
+        const bool armed = r2.proc.armCapture (true);
+        const auto g2 = r2.proc.grabLastBars (4);
+        r2.proc.armCapture (false);
+        std::printf ("  (g) capture armed=%d: grab ok=%d reason '%s'\n", (int) armed, (int) g2.ok, g2.reason.toRawUTF8());
+        check (armed && ! g2.ok, "retrocapture (g): a grab is refused while a normal capture is armed");
+    }
+    P::testTailMutant = 0;
+
+    // (h) The editor row: LISTEN and GRAB 4 BARS. Teeth: GB_NO_ROW (the layout does not reserve the row),
+    // GB_ALWAYS_ON (GRAB enabled with Listen off), GB_NO_FORWARD (LISTEN does not reach the processor),
+    // GB_NO_CLICK (the GRAB click does nothing).
+    using E = HotStepLinkEditor;
+    E::testGrabMutant = teethVar == "GB_NO_ROW" ? 1 : teethVar == "GB_ALWAYS_ON" ? 2 : teethVar == "GB_NO_FORWARD" ? 3 : teethVar == "GB_NO_CLICK" ? 4 : 0;
+    {
+        // h1: the row at the minimum window and two larger ones.
+        Rig r (48000.0, 480, 120.0);
+        E ed (r.proc);
+        // The two small sizes are below the minimum window (not reachable by resizing). 980 x 640 is the size the
+        // older fit test uses: the row gives way, whole, there. 980 x 652 is the smallest height that keeps the row.
+        const struct { int w, h; bool shown; } sizes[] = { { E::kMinWindowW, E::kMinWindowH, true }, { 1400, 900, true }, { 1920, 1300, true },
+                                                           { 980, 652, true }, { 980, 640, false } };
+        for (const auto& z : sizes)
+        {
+            ed.setSize (z.w, z.h);
+            ed.resized();
+            const auto lb = ed.listenBoundsForTest(), gb = ed.grabBoundsForTest(), cb = ed.captureNowBoundsForTest();
+            const auto re = ed.reanalyzeBoundsForTest(), plate = ed.setupPlateForTest(), src = ed.sourcePanelForTest();
+            juce::GlyphArrangement ga;
+            ga.addLineOfText (juce::Font (juce::FontOptions (15.0f)), "GRAB 4 BARS", 0.0f, 0.0f);
+            const int need = (int) std::ceil (ga.getBoundingBox (0, -1, true).getWidth()) + 16;
+            const auto tag = juce::String (z.w) + "x" + juce::String (z.h) + ": ";
+            std::printf ("  (h1) %d x %d: LISTEN %s, GRAB %s (text needs %d px), CAPTURE %s, source wave h=%d (want >= 60), re-analyze bottom %d vs plate bottom %d (want <= %d)\n",
+                         z.w, z.h, lb.toString().toRawUTF8(), gb.toString().toRawUTF8(), need, cb.toString().toRawUTF8(), src.getHeight(), re.getBottom(), plate.getBottom(), plate.getBottom() - 8);
+            check (ed.grabVisibleForTest() == z.shown, (tag + (z.shown ? "LISTEN and GRAB are shown in the plugin" : "the row gives way on a plate too short for it")).toRawUTF8());
+            if (z.shown)
+            {
+                check (lb.getHeight() == 28 && gb.getHeight() == 28 && gb.getWidth() >= need && lb.getWidth() >= 70, (tag + "LISTEN and GRAB are 28 px high and wide enough for their text").toRawUTF8());
+                check (plate.contains (lb) && plate.contains (gb), (tag + "the row is inside the setup plate").toRawUTF8());
+                check (! lb.intersects (gb) && ! lb.intersects (cb) && ! gb.intersects (cb) && ! lb.intersects (re) && ! gb.intersects (re),
+                       (tag + "the row overlaps neither CAPTURE nor RE-ANALYZE nor itself").toRawUTF8());
+            }
+            check (re.getHeight() == 28 && re.getBottom() <= plate.getBottom() - 8 && src.getHeight() >= 60,
+                   (tag + "RE-ANALYZE still fits and the source waveform keeps at least 60 px").toRawUTF8());
+        }
+    }
+    {
+        // h2: behaviour. Listen off: GRAB is disabled and says why; LISTEN reaches the processor; a click grabs.
+        Rig r (48000.0, 480, 120.0);
+        E ed (r.proc);
+        ed.setSize (E::kMinWindowW, E::kMinWindowH);
+        ed.runRefreshForTest();
+        const bool offEnabled = ed.grabEnabledForTest();
+        const auto offTip = ed.grabTooltipForTest();
+        ed.clickListenForTest (true);
+        const bool procOn = r.proc.isListening();
+        const bool onEnabled = ed.grabEnabledForTest();
+        r.play (0.0, 21.5);
+        ed.clickGrabForTest();
+        const auto msg = ed.grabMessageForTest();
+        const auto capText = ed.captureNowTextForTest();
+        std::vector<float> v;
+        double frate = 0.0;
+        const bool read = r.proc.sourceReady() && readCh0 (r.proc.getSourceFile(), v, frate);
+        std::printf ("  (h2) Listen off: GRAB enabled=%d (want 0) tip '%s'; LISTEN click: processor listening=%d (want 1), GRAB enabled=%d (want 1); after 21.5 quarters and a click: message '%s', CAPTURE reads '%s', file %zu frames (want 384000)\n",
+                     (int) offEnabled, offTip.toRawUTF8(), (int) procOn, (int) onEnabled, msg.toRawUTF8(), capText.toRawUTF8(), v.size());
+        check (! offEnabled && offTip.containsIgnoreCase ("LISTEN"), "retrocapture (h2): with Listen off GRAB is disabled and the tip says to turn LISTEN on");
+        check (procOn && onEnabled, "retrocapture (h2): LISTEN switches the processor on and enables GRAB");
+        check (read && v.size() == 384000 && msg == "Grabbed the last 4 bars", "retrocapture (h2): the GRAB click writes the 4 bars as the source and says so");
+        check (capText == "CAPTURED 4 BARS", "retrocapture (h2): the state button reads CAPTURED 4 BARS after a grab");
+
+        // a capture armed: GRAB is disabled again.
+        const bool armed = r.proc.armCapture (true);
+        const bool armedEnabled = ed.grabEnabledForTest();
+        r.proc.armCapture (false);
+        std::printf ("  (h2) capture armed=%d: GRAB enabled=%d (want 0)\n", (int) armed, (int) armedEnabled);
+        check (armed && ! armedEnabled, "retrocapture (h2): GRAB is disabled while a capture is armed");
+
+        // LISTEN off again: the processor stops and the tail is dropped by the audio thread.
+        ed.clickListenForTest (false);
+        r.play (21.5, 22.0);
+        std::printf ("  (h2) LISTEN off: processor listening=%d (want 0) tail frames %lld (want 0)\n", (int) r.proc.isListening(), (long long) r.proc.tailWrittenForTest());
+        check (! r.proc.isListening() && r.proc.tailWrittenForTest() == 0, "retrocapture (h2): LISTEN off stops the processor and empties the tail");
+    }
+    {
+        // h3: a short tail is said to be short; no tempo is a refusal with its reason; a new editor starts from the processor.
+        Rig r (48000.0, 480, 120.0);
+        juce::String partialMsg, refusedMsg;
+        {
+            E ed (r.proc);
+            ed.setSize (E::kMinWindowW, E::kMinWindowH);
+            ed.clickListenForTest (true);
+            r.play (0.0, 5.0);
+            ed.clickGrabForTest();
+            partialMsg = ed.grabMessageForTest();
+        }
+        {
+            Rig r2 (48000.0, 480, 120.0, false);
+            E ed2 (r2.proc);
+            ed2.setSize (E::kMinWindowW, E::kMinWindowH);
+            ed2.clickListenForTest (true);
+            r2.play (0.0, 8.0);
+            ed2.clickGrabForTest();
+            refusedMsg = ed2.grabMessageForTest();
+        }
+        E ed3 (r.proc); // a new editor on the same processor (the host reopened the window)
+        ed3.runRefreshForTest();
+        const bool syncOn = ed3.listenToggleForTest();
+        Rig r4 (48000.0, 480, 120.0);
+        E ed4 (r4.proc);
+        std::printf ("  (h3) 5 quarters: '%s' (want 'Grabbed 1.0 of 4 bars ...'); no tempo: '%s'; reopened editor LISTEN on=%d (want 1); fresh processor LISTEN on=%d (want 0)\n",
+                     partialMsg.toRawUTF8(), refusedMsg.toRawUTF8(), (int) syncOn, (int) ed4.listenToggleForTest());
+        check (partialMsg.startsWith ("Grabbed 1.0 of 4 bars"), "retrocapture (h3): a short tail reads 'Grabbed 1.0 of 4 bars'");
+        check (refusedMsg.startsWith ("Grab refused: ") && refusedMsg.containsIgnoreCase ("tempo"), "retrocapture (h3): no host tempo is refused with its reason");
+        check (syncOn && ! ed4.listenToggleForTest(), "retrocapture (h3): LISTEN follows the processor, and starts off in a fresh one");
+    }
+    E::testGrabMutant = 0;
+}
+
+// Retroactive capture, slice 1: the rolling tail and the bar arithmetic (pure, exact numbers).
+static void testRollingTail()
+{
+    using namespace RollingTail;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    std::printf ("Rolling tail: bar length, bar line, ring, skip, writer race (teeth: %s)%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    const int mBars = teethVar == "RT_NO_BEATS" ? 1 : teethVar == "RT_NO_BPM" ? 2 : 0;
+    const int mLine = teethVar == "RT_NO_BARLINE" ? 3 : 0;
+    const int mGrab = teethVar == "RT_NO_RECHECK" ? 11 : teethVar == "RT_NO_SKIP" ? 12 : 0;
+
+    // (a) bar length.
+    const auto f44 = barsToFrames (4, 4.0, 120.0, 48000.0, mBars);
+    const auto f34 = barsToFrames (4, 3.0, 90.0, 44100.0, mBars);
+    const auto f68 = barsToFrames (1, 3.0, 100.0, 48000.0, mBars);
+    const auto f0 = barsToFrames (4, 4.0, 0.0, 48000.0, mBars);
+    std::printf ("  (a) 4 bars 4/4 at 120 = %lld (want 384000); 4 bars 3/4 at 90 @44.1k = %lld (want 352800); 1 bar 6/8 at 100 = %lld (want 86400); no tempo = %lld (want 0)\n",
+                 (long long) f44, (long long) f34, (long long) f68, (long long) f0);
+    check (f44 == 384000, "rollingtail (a): 4 bars of 4/4 at 120 bpm");
+    check (f34 == 352800, "rollingtail (a): 4 bars of 3/4 at 90 bpm uses the bar length");
+    check (f68 == 86400, "rollingtail (a): 1 bar of 6/8 at 100 bpm");
+    check (f0 == 0, "rollingtail (a): no host tempo gives 0");
+    check (barsToFrames (4, 4.0, 150.0, 48000.0, mBars) == 307200, "rollingtail (a): 4 bars of 4/4 at 150 bpm follow the tempo");
+
+    // (b) distance to the last bar line.
+    const auto s1 = framesSinceBarLine (9.5, 4.0, 120.0, 48000.0, mLine);
+    const auto s2 = framesSinceBarLine (-0.5, 4.0, 120.0, 48000.0, mLine);
+    const auto s3 = framesSinceBarLine (8.0, 4.0, 120.0, 48000.0, mLine);
+    std::printf ("  (b) ppq 9.5 = %lld (want 36000); ppq -0.5 = %lld (want 84000); on the bar line = %lld (want 0)\n", (long long) s1, (long long) s2, (long long) s3);
+    check (s1 == 36000, "rollingtail (b): 1.5 quarters past the bar line at 120 bpm");
+    check (s2 == 84000, "rollingtail (b): a count-in position wraps into the previous bar");
+    check (s3 == 0, "rollingtail (b): exactly on the bar line is 0");
+
+    auto ramp = [] (std::vector<float>& l, std::vector<float>& r, std::int64_t from, int n)
+    {
+        l.resize ((size_t) n);
+        r.resize ((size_t) n);
+        for (int i = 0; i < n; ++i)
+        {
+            l[(size_t) i] = (float) (from + i);
+            r[(size_t) i] = -(float) (from + i) - 0.5f;
+        }
+    };
+    std::int64_t pushed = 0;
+    auto feed = [&] (Tail& t, int total, int block)
+    {
+        std::vector<float> l, r;
+        for (int done = 0; done < total;)
+        {
+            const int n = std::min (block, total - done);
+            ramp (l, r, pushed, n);
+            const float* in[2] = { l.data(), r.data() };
+            t.push (in, 2, n);
+            pushed += n;
+            done += n;
+        }
+    };
+    // exact: every returned frame is the value that was pushed at that absolute index.
+    auto exact = [] (const std::vector<std::vector<float>>& out, const Tail::Grab& g, std::int64_t& badAt)
+    {
+        badAt = -1;
+        for (int i = 0; i < g.frames; ++i)
+        {
+            const std::int64_t a = g.firstFrame + i;
+            if (out[0][(size_t) i] != (float) a || out[1][(size_t) i] != -(float) a - 0.5f)
+            {
+                badAt = a;
+                return false;
+            }
+        }
+        return true;
+    };
+    std::vector<std::vector<float>> out;
+    std::int64_t bad = -1;
+
+    // (c) empty tail, then a block count that wraps the ring several times.
+    {
+        Tail t;
+        t.prepare (2, 1000, 100);
+        const auto e = t.grab (out, 500, 0, [] {}, mGrab);
+        std::printf ("  (c) empty tail: %d frames (want 0)\n", e.frames);
+        check (e.frames == 0, "rollingtail (c): nothing pushed gives no frames");
+        pushed = 0;
+        feed (t, 500, 64);
+        const auto g1 = t.grab (out, 300, 0, [] {}, mGrab);
+        const bool ok1 = exact (out, g1, bad);
+        std::printf ("  (c) 500 pushed, grab 300: first %lld frames %d trimmed %d exact %d (want first 200 frames 300)\n", (long long) g1.firstFrame, g1.frames, g1.trimmed ? 1 : 0, ok1 ? 1 : 0);
+        check (g1.firstFrame == 200 && g1.frames == 300 && ! g1.trimmed && ok1, "rollingtail (c): the last 300 of 500 frames, exact");
+        feed (t, 2250, 64);
+        const auto g2 = t.grab (out, 5000, 0, [] {}, mGrab);
+        const bool ok2 = exact (out, g2, bad);
+        std::printf ("  (c) 2750 pushed (wrapped ring), grab 5000: first %lld frames %d (want first 1850 frames 900, usable) exact %d bad@%lld\n",
+                     (long long) g2.firstFrame, g2.frames, ok2 ? 1 : 0, (long long) bad);
+        check (g2.frames == 900 && g2.firstFrame == 1850 && ok2, "rollingtail (c): a wrapped ring returns its newest usable frames, exact");
+    }
+
+    // (d) skip the newest frames (ending the take on a bar line).
+    {
+        Tail t;
+        t.prepare (2, 1000, 100);
+        pushed = 0;
+        feed (t, 2000, 100);
+        const auto g = t.grab (out, 400, 128, [] {}, mGrab);
+        const bool ok = exact (out, g, bad);
+        std::printf ("  (d) 2000 pushed, grab 400 skipping the newest 128: first %lld frames %d (want first 1472 frames 400) exact %d\n", (long long) g.firstFrame, g.frames, ok ? 1 : 0);
+        check (g.firstFrame == 1472 && g.frames == 400 && ok, "rollingtail (d): the range ends 128 frames before the newest");
+    }
+
+    // (e) the writer runs into the oldest frames while the reader copies them.
+    {
+        Tail t;
+        t.prepare (2, 1000, 100);
+        pushed = 0;
+        feed (t, 1000, 100);
+        const auto g = t.grab (out, 900, 0, [&] { feed (t, 300, 100); }, mGrab);
+        const bool ok = exact (out, g, bad);
+        std::printf ("  (e) writer pushes 300 mid-copy: first %lld frames %d trimmed %d (want first 400 frames 600 trimmed 1) exact %d bad@%lld\n",
+                     (long long) g.firstFrame, g.frames, g.trimmed ? 1 : 0, ok ? 1 : 0, (long long) bad);
+        check (ok && g.trimmed && g.firstFrame == 400 && g.frames == 600, "rollingtail (e): overwritten frames are trimmed, the rest is exact");
+    }
+
+    // (f) a mono input fills both channels; one block longer than the ring keeps its newest frames.
+    {
+        Tail t;
+        t.prepare (2, 1000, 100);
+        std::vector<float> m (3000);
+        for (int i = 0; i < 3000; ++i)
+            m[(size_t) i] = (float) i;
+        const float* in[1] = { m.data() };
+        t.push (in, 1, 3000);
+        const auto g = t.grab (out, 900, 0, [] {}, mGrab);
+        bool ok = g.frames == 900 && g.firstFrame == 2100;
+        for (int i = 0; ok && i < g.frames; ++i)
+            ok = out[0][(size_t) i] == (float) (2100 + i) && out[1][(size_t) i] == (float) (2100 + i);
+        std::printf ("  (f) mono block of 3000 into a 1000 ring: first %lld frames %d both channels equal %d (want first 2100 frames 900)\n", (long long) g.firstFrame, g.frames, ok ? 1 : 0);
+        check (ok && t.written() == 3000, "rollingtail (f): mono fills both channels, an oversize block keeps the newest frames");
+    }
+
+    // (g) two real threads. The writer pushes 512-frame blocks flat out into a ring of 8192 while the
+    // reader asks for more than the ring can give, so every grab reaches the oldest frames the writer is
+    // about to overwrite. Frame i of the ramp is (i mod 2^20), the right channel is -(that) - 0.5, so a
+    // frame from another lap, a torn block or a swapped channel all show. Teeth: TS_NO_RECHECK (no
+    // re-check after the copy), TS_NO_GUARD (no guard band: the block in flight is not kept out of reach).
+    {
+        const bool noGuard = teethVar == "TS_NO_GUARD";
+        const int mStress = teethVar == "TS_NO_RECHECK" ? 11 : 0;
+        const int block = 512;
+        Tail t;
+        t.prepare (2, 8192, noGuard ? 0 : 1024);
+        std::atomic<bool> stop { false };
+        std::thread writer ([&]
+        {
+            std::vector<float> l ((size_t) block), r ((size_t) block);
+            std::int64_t pos = 0;
+            while (! stop.load (std::memory_order_relaxed))
+            {
+                for (int i = 0; i < block; ++i)
+                {
+                    const float v = (float) ((pos + i) & 0xFFFFF);
+                    l[(size_t) i] = v;
+                    r[(size_t) i] = -v - 0.5f;
+                }
+                const float* in[2] = { l.data(), r.data() };
+                t.push (in, 2, block);
+                pos += block;
+            }
+        });
+        long long grabs = 0, torn = 0, trimmedGrabs = 0, framesChecked = 0;
+        std::int64_t firstBad = -1;
+        std::vector<std::vector<float>> o;
+        const auto until = juce::Time::getMillisecondCounter() + 1500;
+        while (juce::Time::getMillisecondCounter() < until)
+        {
+            const auto g = t.grab (o, 100000, 0, [] {}, mStress);
+            if (g.frames <= 0)
+                continue; // the writer has not published the first block yet
+            ++grabs;
+            if (g.trimmed)
+                ++trimmedGrabs;
+            bool ok = (int) o[0].size() == g.frames && (int) o[1].size() == g.frames;
+            for (int i = 0; ok && i < g.frames; ++i)
+            {
+                const float v = (float) ((g.firstFrame + i) & 0xFFFFF);
+                if (o[0][(size_t) i] != v || o[1][(size_t) i] != -v - 0.5f)
+                {
+                    ok = false;
+                    if (firstBad < 0)
+                        firstBad = g.firstFrame + i;
+                }
+            }
+            framesChecked += g.frames;
+            if (! ok)
+                ++torn;
+        }
+        stop.store (true);
+        writer.join();
+        std::printf ("  (g) two threads, 1.5 s: %lld grabs, %lld frames checked, %lld torn (want 0), %lld trimmed by the re-check (want > 0), first bad frame %lld\n",
+                     grabs, framesChecked, torn, trimmedGrabs, (long long) firstBad);
+        check (grabs > 1000, "rollingtail (g): the stress run made more than 1000 grabs");
+        check (torn == 0, "rollingtail (g): every grab under a running writer is an exact stretch of the ramp");
+        check (trimmedGrabs > 0, "rollingtail (g): the writer did overrun the oldest frames during copies, and the re-check trimmed them");
+    }
+}
+
+static void testTakeSlices (const juce::File& tmp)
+{
+    using P = HotStepLinkProcessor;
+    using namespace SliceMarkers;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    std::printf ("Take slices: open, undo, redo, store, Cancel (teeth: %s)%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    TakeEditorPanel::testSliceMutant = teethVar == "SL_SNAP_NO_SLICES" ? 1 : teethVar == "SL_NOT_STORED" ? 2
+                                     : teethVar == "SL_OPEN_WIPES_SLICES" ? 3 : teethVar == "SL_CANCEL_KEEPS" ? 4 : 0;
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = false;
+    const auto d = tmp.getChildFile ("takeslices_test");
+    d.createDirectory();
+    const double sr = 48000.0;
+    const juce::int64 len = 384000;
+    juce::AudioBuffer<float> buf (1, (int) len);
+    for (int i = 0; i < (int) len; ++i)
+        buf.setSample (0, i, 0.3f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 100.0 * i / sr));
+    const auto wav = writeWav (d.getChildFile ("bare.wav"), buf, sr);
+    std::string stored;
+    int storeCalls = 0;
+    auto fresh = [&] (const std::string& text) -> std::unique_ptr<TakeEditorPanel>
+    {
+        auto p = std::make_unique<TakeEditorPanel>();
+        auto& panel = *p;
+        panel.setSize (590, 686);
+        panel.onSetEdit = [] (const juce::File&, const TakeEdit::EditData&) { return true; };
+        panel.onApply = [] (const juce::File&, const TakeEdit::EditData&, const TakeEdit::EditOptions&, juce::String&) { return (juce::uint64) 0; };
+        panel.onReport = [] (juce::uint64, P::TakeEditReport&) { return false; };
+        panel.onSetGrid = [] (const juce::File&, const TakeEdit::GridEdit&) { return true; };
+        panel.onSetSlices = [&] (const juce::File&, const std::string& t) { stored = t; ++storeCalls; return true; };
+        panel.onClosed = [] {};
+        TakeEditorPanel::Take take;
+        take.temp = wav;
+        take.name = wav.getFileName();
+        take.slicesText = text;
+        panel.open (take);
+        for (int i = 0; i < 500 && ! panel.headerReadyForTest() && ! panel.peaksFailedForTest(); ++i)
+        {
+            juce::Thread::sleep (10);
+            panel.tick();
+        }
+        panel.tick();
+        return p;
+    };
+    const auto fix = sliceFixture();
+    const auto fixText = encode (fix);
+    std::vector<Onset> onsets;
+    for (int i = 0; i < 8; ++i)
+        onsets.push_back ({ 20000 + 30000 * (std::int64_t) i, 10.0 - i });
+
+    {
+        auto p = fresh (fixText);
+        auto& panel = *p;
+        const bool loaded = sameState (panel.slicesForTest(), fix);
+        std::printf ("  (a) opened with %d markers, sens %.2f, %d suppressed (want 3, 0.40, 1)\n",
+                     (int) panel.slicesForTest().s.size(), panel.slicesForTest().sens, (int) panel.slicesForTest().suppressed.size());
+        check (loaded, "takeslices (a): open loads the take's stored slice markers");
+
+        // (b) one gesture, one step, and the take gets the new text.
+        const int d0 = panel.undoDepthForTest();
+        panel.beginGestureForTest();
+        const bool added = add (panel.slicesForTest(), 60000, len);
+        panel.endGestureForTest();
+        const auto edited = panel.slicesForTest();
+        std::printf ("  (b) added=%d steps +%d markers %d stored '%s'\n", (int) added, panel.undoDepthForTest() - d0,
+                     (int) edited.s.size(), stored.c_str());
+        check (added && panel.undoDepthForTest() - d0 == 1 && edited.s.size() == 4, "takeslices (b): adding a marker is exactly one undo step");
+        check (stored == encode (edited), "takeslices (b): the take was handed the edited slice text");
+
+        // (c) undo and redo give the exact states and re-store them.
+        const bool un = panel.undoForTest();
+        const bool undone = sameState (panel.slicesForTest(), fix);
+        const bool undoStored = stored == fixText;
+        const bool re = panel.redoForTest();
+        const bool redone = sameState (panel.slicesForTest(), edited);
+        const bool redoStored = stored == encode (edited);
+        std::printf ("  (c) undo %d exact %d stored %d; redo %d exact %d stored %d\n", (int) un, (int) undone, (int) undoStored, (int) re, (int) redone, (int) redoStored);
+        check (un && undone && re && redone, "takeslices (c): undo and redo restore the slice state exactly");
+        check (undoStored && redoStored, "takeslices (c): undo and redo hand the take the restored text");
+
+        // (d) a gesture that changes nothing is no step.
+        const int d1 = panel.undoDepthForTest();
+        panel.beginGestureForTest();
+        panel.endGestureForTest();
+        check (panel.undoDepthForTest() == d1, "takeslices (d): an unchanged gesture pushes no step");
+
+        // (e) a whole sensitivity drag is one step, and undo gives back the state from before it.
+        const auto preDrag = panel.slicesForTest();
+        const int d2 = panel.undoDepthForTest();
+        panel.beginGestureForTest();
+        applySensitivity (panel.slicesForTest(), 0.9, onsets, len, sr);
+        applySensitivity (panel.slicesForTest(), 0.5, onsets, len, sr);
+        applySensitivity (panel.slicesForTest(), 0.1, onsets, len, sr);
+        panel.endGestureForTest();
+        const auto postDrag = panel.slicesForTest();
+        const int steps = panel.undoDepthForTest() - d2;
+        panel.undoForTest();
+        const bool back = sameState (panel.slicesForTest(), preDrag);
+        panel.redoForTest();
+        const bool fwd = sameState (panel.slicesForTest(), postDrag);
+        std::printf ("  (e) drag steps +%d, markers %d -> %d, undo exact %d, redo exact %d\n", steps, (int) preDrag.s.size(), (int) postDrag.s.size(), (int) back, (int) fwd);
+        check (steps == 1 && ! sameState (postDrag, preDrag) && back && fwd, "takeslices (e): a whole sensitivity drag is one step and undoes exactly");
+
+        // (f) Cancel puts back the text the take was opened with.
+        panel.close (true);
+        std::printf ("  (f) after Cancel the take holds '%s' (want '%s')\n", stored.c_str(), fixText.c_str());
+        check (stored == fixText, "takeslices (f): Cancel hands the take back the slices it was opened with");
+    }
+    {
+        // (g) Close (not Cancel) keeps the edit, and the next open of the take shows it.
+        auto p = fresh (fixText);
+        auto& panel = *p;
+        panel.beginGestureForTest();
+        add (panel.slicesForTest(), 60000, len);
+        panel.endGestureForTest();
+        const auto edited = panel.slicesForTest();
+        panel.close (false);
+        const auto keptText = stored;
+        auto p2 = fresh (keptText);
+        const bool same = stored == encode (edited) && sameState (p2->slicesForTest(), edited);
+        std::printf ("  (g) kept '%s', reopened with %d markers (want 4)\n", keptText.c_str(), (int) p2->slicesForTest().s.size());
+        check (same, "takeslices (g): Close keeps the edit and a reopen of the take shows it");
+    }
+    std::printf ("  store calls: %d\n", storeCalls);
+    TakeEditorPanel::testSliceMutant = 0;
+    P::tempoMeasureEnabled = savedMeasure;
+    d.deleteRecursively();
+}
+
+// derivedcarry (row 57e25819 follow-up): a take made from another take (crop, loop, stretch, warp)
+// must not keep the source's hand grid positions, warp markers, warp tag or slice markers; those are
+// positions in the SOURCE file. A plain crop moves the hand grid's downbeat the way it moves the
+// measured one. Run on the code before the fix this fails with the numbers printed below.
+static void testDerivedCarry (const juce::File& tmp)
+{
+    using P = HotStepLinkProcessor;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    P::testCarryGridMutant = teethVar == "LOOP_CARRY_OLD" ? 4 : teethVar == "LOOP_GRID_OLD" ? 5 : teethVar == "LOOP_GRID_NO_GUARD" ? 6
+                           : teethVar == "SLICE_CARRY_OLD" ? 7 : teethVar == "SLICE_NO_SHIFT" ? 8 : teethVar == "SLICE_NO_REPEAT" ? 9
+                           : teethVar == "SLICE_WARP_KEEPS" ? 13 : 0;
+    P::testSliceCarryMutant = teethVar == "SLICE_NO_RANGE" ? 10 : teethVar == "SLICE_NO_SORT" ? 11 : teethVar == "SLICE_NO_GAP" ? 12 : 0;
+    std::printf ("Derived takes: warp markers and warp tag are not copied; slice and grid positions move with the audio%c", 10);
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = false;
+    const auto dir = tmp.getChildFile ("derivedcarry_test");
+    dir.createDirectory();
+    dir.getChildFile ("dl").createDirectory();
+    const double sr = 48000.0;
+    const juce::int64 len = 384000;
+    juce::AudioBuffer<float> ramp (1, (int) len);
+    for (int i = 0; i < (int) len; ++i)
+        ramp.setSample (0, i, 0.1f + 0.8f * (float) i / (float) len);
+    auto p = std::make_unique<P>();
+    p->setStableRoot (dir.getChildFile ("stable"));
+    p->setCollectionRoot (dir.getChildFile ("coll"));
+    DawJob j;
+    j.localId = 1;
+    j.request.caption = "derived carry case";
+    j.request.expectedBackend = "sa3";
+    j.request.bpm = 100.0;
+    j.request.seed = 9900;
+    j.request.durationS = 8.0;
+    j.takeFiles.add (writeWav (dir.getChildFile ("dl").getChildFile ("carryA.wav"), ramp, sr));
+    j.takeSeeds.add (9900);
+    p->registerTakeAndWait (j, 0);
+    p->waitTakeMeasureIdle();
+    auto entryOf = [&] (const juce::String& n)
+    {
+        for (const auto& t : p->getTakes())
+            if (t.name == n)
+                return t;
+        return HslinkTakeEntry();
+    };
+    auto src = entryOf ("carryA.wav");
+    TakeEdit::GridEdit ge;
+    ge.set = true;
+    ge.bpm = 100.0;
+    ge.downbeatSec = 0.30;
+    p->setTakeGrid (src.temp, ge);
+    const std::vector<WarpMarkers::Marker> wm { { 0, 0, false }, { 96000, 100000, true }, { 384000, 384000, false } };
+    p->setTakeWarp (src.temp, wm, true, 110.0);
+    // Source slices (frames at 48 kHz): 0.5 s detected, 1.5 s pinned, 3.125 s pinned, 6.25 s detected; sensitivity 0.3;
+    // two removed detected markers remembered at 100000 and 200000.
+    SliceMarkers::State sl;
+    sl.sens = 0.3;
+    sl.s.push_back ({ 24000, false });
+    sl.s.push_back ({ 72000, true });
+    sl.s.push_back ({ 150000, true });
+    sl.s.push_back ({ 300000, false });
+    sl.suppressed = { 100000, 200000 };
+    p->setTakeSlices (src.temp, SliceMarkers::encode (sl));
+    src = entryOf ("carryA.wav");
+    std::printf ("  source: grid set %d bpm %.1f down %.2f; warp markers %d edited %d tag %.1f; slices %d chars\n", (int) src.gridEdit.set, src.gridEdit.bpm,
+                 src.gridEdit.downbeatSec, (int) src.warpMarkers.size(), (int) src.warpMarkersEdited, src.warpTagBpm, (int) src.slicesText.size());
+    check (src.gridEdit.set && src.warpMarkers.size() == 3 && src.warpMarkersEdited && src.warpTagBpm == 110.0 && ! src.slicesText.empty(),
+           "derivedcarry: the source take has a hand grid, warp markers with a tag and slice markers to begin with");
+
+    auto derived = [&] (const char* what, const std::function<void (juce::String&)>& make)
+    {
+        juce::StringArray before;
+        for (const auto& t : p->getTakes())
+            before.add (t.name);
+        juce::String newName;
+        make (newName);
+        if (newName.isEmpty())
+            for (const auto& t : p->getTakes())
+                if (! before.contains (t.name))
+                    newName = t.name;
+        auto d = entryOf (newName);
+        std::printf ("  %s -> '%s': warp markers %d edited %d tag %.1f; slices %d chars; grid set %d bpm %.1f down %.3f\n", what, newName.toRawUTF8(),
+                     (int) d.warpMarkers.size(), (int) d.warpMarkersEdited, d.warpTagBpm, (int) d.slicesText.size(), (int) d.gridEdit.set,
+                     d.gridEdit.bpm, d.gridEdit.downbeatSec);
+        return d;
+    };
+    auto clean = [] (const HslinkTakeEntry& d) { return d.warpMarkers.empty() && ! d.warpMarkersEdited && d.warpTagBpm == 0.0; };
+    // Row B: a derived take's slice markers sit where the same audio is in its file. want = { frame in the result,
+    // frame it came from in the source, pinned }; sup = the remembered removed frames. Besides the frames, the sample
+    // of the result file at each marker must equal the sample of the source at its origin (the source is a ramp, so
+    // every position has its own value: a marker on the wrong audio cannot pass). Markers near the file's ends are
+    // not sampled (the end fades).
+    struct SlWant { juce::int64 out, from; bool pinned; bool sample = true; }; // sample = false: the audio there is faded (a loop seam)
+    auto sampleAt = [] (const juce::File& f, juce::int64 frame)
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (new juce::FileInputStream (f), true));
+        if (rd == nullptr || frame < 0 || frame >= rd->lengthInSamples)
+            return -9.0f;
+        juce::AudioBuffer<float> b (juce::jmax (1, (int) rd->numChannels), 1);
+        rd->read (&b, 0, 1, frame, true, true);
+        return b.getSample (0, 0);
+    };
+    auto slicesAre = [&] (const char* what, const HslinkTakeEntry& d, const std::vector<SlWant>& want, const std::vector<juce::int64>& sup)
+    {
+        SliceMarkers::State st;
+        const bool dec = ! d.slicesText.empty() && SliceMarkers::decode (d.slicesText, st);
+        std::printf ("  %s slices:", what);
+        for (const auto& m : st.s)
+            std::printf (" %lld%c", (long long) m.src, m.pinned ? 'p' : 'd');
+        std::printf (" | suppressed");
+        for (const auto f : st.suppressed)
+            std::printf (" %lld", (long long) f);
+        std::printf (" | sens %.2f | want %d markers%c", st.sens, (int) want.size(), 10);
+        bool ok = dec && st.s.size() == want.size() && st.suppressed == sup && std::abs (st.sens - 0.3) < 1.0e-9;
+        double worst = 0.0;
+        int sampled = 0;
+        const auto outLen = (juce::int64) std::llround (d.durationS * sr);
+        for (size_t i = 0; ok && i < want.size(); ++i)
+        {
+            ok = st.s[i].src == want[i].out && st.s[i].pinned == want[i].pinned;
+            if (ok && want[i].sample && want[i].out >= 4800 && want[i].out < outLen - 4800)
+            {
+                const double diff = std::abs ((double) sampleAt (d.temp, want[i].out) - (0.1 + 0.8 * (double) want[i].from / (double) len));
+                worst = juce::jmax (worst, diff);
+                ++sampled;
+                ok = diff < 2.0e-4;
+            }
+        }
+        std::printf ("    %d markers sampled on the audio, worst difference to the source's ramp %.6f (limit 0.0002 = about 100 frames)%c", sampled, worst, 10);
+        return ok;
+    };
+
+    // (a) a plain crop from 1.0 s: a clean take; the hand grid's downbeat 0.30 s moves to (0.30 - 1.0) mod 0.6 = 0.50 s.
+    {
+        TakeEdit::EditData ed;
+        ed.cropStart = 48000;
+        ed.cropEnd = 240000;
+        const auto d = derived ("crop", [&] (juce::String& n)
+        {
+            juce::String why;
+            const auto tk = p->requestTakeEdit (src.temp, ed, TakeEdit::EditOptions(), &why);
+            p->waitTakeEditIdle();
+            P::TakeEditReport rep;
+            if (tk != 0 && p->getTakeEditReport (tk, rep))
+                n = rep.newName;
+        });
+        check (d.name.isNotEmpty() && clean (d), "derivedcarry (a): a cropped take has no warp markers or warp tag of its source");
+        check (d.name.isNotEmpty() && slicesAre ("crop 1.0..5.0 s", d, { { 24000, 72000, true }, { 102000, 150000, true } }, { 52000, 152000 }),
+               "derivedcarry (a): a cropped take keeps the slice markers inside the crop, moved by the crop start (72000 -> 24000, 150000 -> 102000), with their pinned flags, the sensitivity and the remembered removals (100000 -> 52000, 200000 -> 152000); the markers outside the crop are gone");
+        check (d.gridEdit.set && d.gridEdit.bpm == 100.0 && std::abs (d.gridEdit.downbeatSec - 0.50) < 0.005,
+               "derivedcarry (a): a cropped take's hand grid keeps its tempo and its downbeat moves by the crop start (0.50 s)");
+    }
+    // (b) a loop export: clean as well.
+    {
+        TakeEdit::EditData ed;
+        ed.loopStart = 48000;
+        ed.loopEnd = 120000;
+        TakeEdit::EditOptions op;
+        op.loopRepeats = 2;
+        const auto d = derived ("loop", [&] (juce::String& n)
+        {
+            juce::String why;
+            const auto tk = p->requestTakeEdit (src.temp, ed, op, &why);
+            p->waitTakeEditIdle();
+            P::TakeEditReport rep;
+            if (tk != 0 && p->getTakeEditReport (tk, rep))
+                n = rep.newName;
+        });
+        check (d.name.isNotEmpty() && clean (d) && ! d.gridEdit.set, "derivedcarry (b): a loop export (2.5 beats, repeated) has no warp markers, warp tag or hand grid of its source");
+        check (d.name.isNotEmpty() && slicesAre ("loop 1.0..2.5 s x2", d, { { 24000, 72000, true }, { 96000, 72000, true } }, { 52000, 124000 }),
+               "derivedcarry (b): a loop export keeps the slice marker inside the loop at its place in the first pass and again one cell later in the repeat (72000 -> 24000 and 96000), its removed frame likewise (100000 -> 52000 and 124000)");
+    }
+    // (b2) Reverse on a crop mirrors the markers in the kept region and puts them back in rising order.
+    {
+        TakeEdit::EditData ed;
+        ed.cropStart = 48000;
+        ed.cropEnd = 240000;
+        ed.reverse = true;
+        const auto d = derived ("crop reversed", [&] (juce::String& n)
+        {
+            juce::String why;
+            const auto tk = p->requestTakeEdit (src.temp, ed, TakeEdit::EditOptions(), &why);
+            p->waitTakeEditIdle();
+            P::TakeEditReport rep;
+            if (tk != 0 && p->getTakeEditReport (tk, rep))
+                n = rep.newName;
+        });
+        check (d.name.isNotEmpty() && slicesAre ("crop 1.0..5.0 s reversed", d, { { 90000, 150000, true }, { 168000, 72000, true } }, { 40000, 140000 }),
+               "derivedcarry (b2): a reversed crop mirrors its slice markers in the kept region (5.0 s - p) and lists them in rising order (150000 -> 90000 first, 72000 -> 168000 second), the removed frames too (200000 -> 40000, 100000 -> 140000)");
+    }
+    // (b3) Cut / splice: the left part keeps its place, the right part moves earlier by the cut plus the crossfade,
+    // a marker inside the cut is gone.
+    {
+        TakeEdit::EditData ed;
+        ed.loopStart = 48000;
+        ed.loopEnd = 120000;
+        ed.loopXfadeMs = 10.0;
+        TakeEdit::EditOptions op;
+        op.cutSplice = true;
+        op.fadeMs = 10.0;
+        const auto d = derived ("cut 1.0..2.5 s", [&] (juce::String& n)
+        {
+            juce::String why;
+            const auto tk = p->requestTakeEdit (src.temp, ed, op, &why);
+            p->waitTakeEditIdle();
+            P::TakeEditReport rep;
+            if (tk != 0 && p->getTakeEditReport (tk, rep))
+                n = rep.newName;
+        });
+        check (d.name.isNotEmpty() && slicesAre ("cut 1.0..2.5 s, 10 ms crossfade", d, { { 24000, 24000, false }, { 77520, 150000, true }, { 227520, 300000, false } }, { 127520 }),
+               "derivedcarry (b3): a cut take keeps the left marker where it is (24000), moves the right ones earlier by the cut plus the 10 ms crossfade (150000 -> 77520, 300000 -> 227520) and loses the marker inside the cut (72000) and the removed frame inside it (100000; 200000 -> 127520)");
+    }
+    // (c) a warp render: clean, and no hand grid (the audio was re-timed).
+    {
+        TakeEdit::EditOptions op;
+        op.warp = wm;
+        const auto d = derived ("warp", [&] (juce::String& n)
+        {
+            juce::String why;
+            const auto tk = p->requestTakeEdit (src.temp, TakeEdit::EditData(), op, &why);
+            p->waitTakeEditIdle();
+            P::TakeEditReport rep;
+            if (tk != 0 && p->getTakeEditReport (tk, rep))
+                n = rep.newName;
+        });
+        check (d.name.isNotEmpty() && clean (d) && ! d.gridEdit.set && d.slicesText.empty(), "derivedcarry (c): a warp render has no warp markers, tag, slice markers or hand grid of its source (the audio was re-timed)");
+    }
+    // (d) a stretch: clean, and no hand grid (the tempo changed).
+    {
+        const auto d = derived ("stretch", [&] (juce::String&)
+        {
+            p->requestTakeStretch (src.temp, 100.0, 120.0);
+            p->waitTakeStretchIdle();
+        });
+        check (d.name.isNotEmpty() && clean (d) && ! d.gridEdit.set && d.slicesText.empty(), "derivedcarry (d): a stretched take has no warp markers, tag, slice markers or hand grid of its source (the tempo changed)");
+    }
+    // (e) the source keeps everything.
+    {
+        const auto s2 = entryOf ("carryA.wav");
+        std::printf ("  source after: grid set %d down %.2f; warp markers %d edited %d tag %.1f; slices %d chars\n", (int) s2.gridEdit.set,
+                     s2.gridEdit.downbeatSec, (int) s2.warpMarkers.size(), (int) s2.warpMarkersEdited, s2.warpTagBpm, (int) s2.slicesText.size());
+        check (s2.gridEdit.set && std::abs (s2.gridEdit.downbeatSec - 0.30) < 1.0e-9 && s2.warpMarkers.size() == 3 && s2.warpMarkersEdited
+               && s2.warpTagBpm == 110.0 && s2.slicesText == src.slicesText, "derivedcarry (e): the source take is unchanged by all four derived takes");
+    }
+    // (f) a loop export carries the MEASURED tempo too, and the downbeat moves by the loop start (the result
+    // is the audio from the loop start), not by 0. Source downbeat 0.30 s at 100 bpm (beat 0.6 s), loop 1.0 s to 2.5 s.
+    {
+        TempoMeasure::Result r;
+        r.valid = true;
+        r.level = TempoMeasure::Level::high;
+        r.bpm = 100.0;
+        r.downbeatSec = 0.30;
+        r.topOnsets = { { 0.5, 1.0f }, { 1.2, 1.0f }, { 3.0, 1.0f } };
+        p->storeTakeTempoForTest (src.temp, r);
+        auto measured = [&] (const char* what, const HslinkTakeEntry& d)
+        {
+            std::printf ("  %s -> '%s': tempo state %d bpm %.1f downbeat %.3f; onsets", what, d.name.toRawUTF8(), (int) d.tempoState, d.tempo.bpm, d.tempo.downbeatSec);
+            for (const auto& o : d.tempo.topOnsets)
+                std::printf (" %.2f", o.sec);
+            std::printf ("%c", 10);
+        };
+        auto loopOf = [&] (bool reverse)
+        {
+            TakeEdit::EditData ed;
+            ed.loopStart = 48000;
+            ed.loopEnd = 120000;
+            ed.reverse = reverse;
+            TakeEdit::EditOptions op;
+            op.loopRepeats = 3;
+            return derived (reverse ? "loop reversed" : "loop", [&] (juce::String& n)
+            {
+                juce::String why;
+                const auto tk = p->requestTakeEdit (src.temp, ed, op, &why);
+                p->waitTakeEditIdle();
+                P::TakeEditReport rep;
+                if (tk != 0 && p->getTakeEditReport (tk, rep))
+                    n = rep.newName;
+            });
+        };
+        const auto lp = loopOf (false);
+        measured ("  measured, loop 1.0..2.5 s x3", lp);
+        check (lp.tempoState == HslinkTakeEntry::tempoMeasured && std::abs (lp.tempo.downbeatSec - 0.50) < 0.005,
+               "derivedcarry (f): a loop export's measured downbeat moves by the loop start ((0.30 - 1.0) mod 0.6 = 0.50 s)");
+        const bool onsetsOk = lp.tempo.topOnsets.size() == 3 && std::abs (lp.tempo.topOnsets[0].sec - 0.2) < 0.005 && std::abs (lp.tempo.topOnsets[1].sec - 1.7) < 0.005 && std::abs (lp.tempo.topOnsets[2].sec - 3.2) < 0.005;
+        check (onsetsOk, "derivedcarry (f): a loop export keeps the onsets inside the loop, at their place in the first pass and in each repeat (0.20 s, 1.70 s, 3.20 s; the onsets at 0.5 s and 3.0 s are outside the loop)");
+        const auto lr = loopOf (true);
+        measured ("  measured, loop reversed", lr);
+        check (lr.tempoState == HslinkTakeEntry::tempoMeasured && std::abs (lr.tempo.downbeatSec - 0.40) < 0.005,
+               "derivedcarry (f): a reversed loop export mirrors the measured downbeat in the loop ((2.5 - 0.30) mod 0.6 = 0.40 s)");
+    }
+    // (g) a loop export carries the HAND grid by the same loop map when the loop is whole beats (the repeats then stay on the grid);
+    // a loop that is not whole beats drops it (the repeats would sit off the grid). Source grid 100 bpm (beat 0.6 s), downbeat 0.30 s.
+    {
+        auto loopGrid = [&] (const char* what, juce::int64 a0, juce::int64 b0, bool reverse, int repeats)
+        {
+            TakeEdit::EditData ed;
+            ed.loopStart = a0;
+            ed.loopEnd = b0;
+            ed.reverse = reverse;
+            TakeEdit::EditOptions op;
+            op.loopRepeats = repeats;
+            const auto d = derived (what, [&] (juce::String& n)
+            {
+                juce::String why;
+                const auto tk = p->requestTakeEdit (src.temp, ed, op, &why);
+                p->waitTakeEditIdle();
+                P::TakeEditReport rep;
+                if (tk != 0 && p->getTakeEditReport (tk, rep))
+                    n = rep.newName;
+            });
+            std::printf ("  hand grid, %s (%.2f..%.2f s x%d): '%s' grid set %d bpm %.1f downbeat %.3f%c", what, (double) a0 / 48000.0, (double) b0 / 48000.0, repeats,
+                         d.name.toRawUTF8(), (int) d.gridEdit.set, d.gridEdit.bpm, d.gridEdit.downbeatSec, 10);
+            return d;
+        };
+        const auto g1 = loopGrid ("grid loop", 48000, 105600, false, 4);
+        check (g1.name.isNotEmpty() && g1.gridEdit.set && g1.gridEdit.bpm == 100.0 && std::abs (g1.gridEdit.downbeatSec - 0.50) < 0.005,
+               "derivedcarry (g): a loop export of two whole beats keeps the hand grid, its downbeat moved by the loop start ((0.30 - 1.0) mod 0.6 = 0.50 s)");
+        const auto g2 = loopGrid ("grid loop reversed", 48000, 105600, true, 4);
+        check (g2.name.isNotEmpty() && g2.gridEdit.set && g2.gridEdit.bpm == 100.0 && std::abs (g2.gridEdit.downbeatSec - 0.10) < 0.005,
+               "derivedcarry (g): a reversed loop export keeps the hand grid mirrored in the loop ((2.2 - 0.30) mod 0.6 = 0.10 s)");
+        const auto g3 = loopGrid ("grid loop off the beat", 48000, 120000, false, 4);
+        check (g3.name.isNotEmpty() && ! g3.gridEdit.set, "derivedcarry (g): a loop of 2.5 beats with repeats has no hand grid (the repeats would sit off the grid)");
+    }
+    // (h) a loop whose repeat lands next to another marker: loop 47980..120000 (cell 72020 frames), markers at 48000 and 119980.
+    // In the result of two passes (144040 frames) 48000 -> 20 and 72040, 119980 -> 72000 and 144020; the 72040 is 40 frames
+    // after 72000, closer than the minimum gap (64), so the first of the two stays.
+    {
+        SliceMarkers::State edge;
+        edge.sens = 0.3;
+        edge.s.push_back ({ 48000, true });
+        edge.s.push_back ({ 119980, true });
+        p->setTakeSlices (src.temp, SliceMarkers::encode (edge));
+        TakeEdit::EditData ed;
+        ed.loopStart = 47980;
+        ed.loopEnd = 120000;
+        TakeEdit::EditOptions op;
+        op.loopRepeats = 2;
+        const auto d = derived ("loop with a marker next to the seam", [&] (juce::String& n)
+        {
+            juce::String why;
+            const auto tk = p->requestTakeEdit (src.temp, ed, op, &why);
+            p->waitTakeEditIdle();
+            P::TakeEditReport rep;
+            if (tk != 0 && p->getTakeEditReport (tk, rep))
+                n = rep.newName;
+        });
+        check (d.name.isNotEmpty() && slicesAre ("loop 47980..120000 x2, markers near both ends", d, { { 20, 48000, true, false }, { 72000, 119980, true, false }, { 144020, 119980, true, false } }, {}),
+               "derivedcarry (h): in a loop of 72020 frames, the marker 20 frames after the loop start lands at 20 and 72040, the one 20 frames before the loop end at 72000 and 144020; the 72040 sits 40 frames after 72000, closer than the minimum gap (64), so it is dropped and every marker is at least 64 frames from the one before");
+    }
+    // (i) the edges of a crop: crop 1.25..5.0 s (60000..240000, 180000 frames). A marker 10 frames before the start is out, one
+    // on the start lands on 0, one 70 frames before the end stays (179930), one exactly on the end (240000 -> 180000, the length
+    // of the result, a frame that does not exist) is out.
+    {
+        SliceMarkers::State edge;
+        edge.sens = 0.3;
+        edge.s = { { 59900, false }, { 60000, true }, { 150000, true }, { 239930, true }, { 240000, true } };
+        p->setTakeSlices (src.temp, SliceMarkers::encode (edge));
+        TakeEdit::EditData ed;
+        ed.cropStart = 60000;
+        ed.cropEnd = 240000;
+        const auto d = derived ("crop 1.25..5.0 s", [&] (juce::String& n)
+        {
+            juce::String why;
+            const auto tk = p->requestTakeEdit (src.temp, ed, TakeEdit::EditOptions(), &why);
+            p->waitTakeEditIdle();
+            P::TakeEditReport rep;
+            if (tk != 0 && p->getTakeEditReport (tk, rep))
+                n = rep.newName;
+        });
+        check (d.name.isNotEmpty() && slicesAre ("crop 60000..240000, markers on its edges", d, { { 0, 60000, true, false }, { 90000, 150000, true }, { 179930, 239930, true, false } }, {}),
+               "derivedcarry (i): at the edges of a crop, a marker 100 frames before the start is gone, one on the start is at 0, one 70 frames before the end stays at 179930, and one exactly on the end (frame 180000, the length of the result) is gone");
+    }
+    P::testCarryGridMutant = 0;
+    P::testSliceCarryMutant = 0;
+    P::tempoMeasureEnabled = savedMeasure;
+    dir.deleteRecursively();
+}
+
+// sliceui (row 57e25819, slice 4c): the editor side of slicing. Detection on the pool thread
+// with its cache, the sensitivity slider, the lane gestures (real mouse events), the over-cap
+// question, the WAV-only choice, and a run through a real processor. Teeth (HSLINK_TEETH):
+// SLU_CAP_NO_CONFIRM, SLU_WAV_IGNORED, SLU_SENS_NO_APPLY, SLU_LANE_NO_ADD, SLU_DETECT_EACH_SLIDE, SLU_ZOOM_IGNORED.
+static void testSliceUi (const juce::File& tmp)
+{
+    using P = HotStepLinkProcessor;
+    using namespace SliceMarkers;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    std::printf ("Slice UI: detect, slider, lane, export buttons (teeth: %s)%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    TakeEditorPanel::testSliceMutant = teethVar == "SLU_CAP_NO_CONFIRM" ? 5 : teethVar == "SLU_WAV_IGNORED" ? 6 : teethVar == "SLU_SENS_NO_APPLY" ? 7
+                                     : teethVar == "SLU_LANE_NO_ADD" ? 9 : teethVar == "SLU_DETECT_EACH_SLIDE" ? 10 : teethVar == "SLU_ZOOM_IGNORED" ? 11
+                                     : teethVar == "SLU_PLAY_ON_DRAG" ? 12 : teethVar == "SLU_PLAY_TO_END" ? 13
+                                     : teethVar == "SLU_CUE_DRAWN" ? 14 : teethVar == "SLU_CUE_ROOM" ? 15
+                                     : teethVar == "SLU_GRID_UNPINNED" ? 16 : teethVar == "SLU_GRID_KEEP_OLD" ? 17 : teethVar == "SLU_GRID_BAR_BEATS" ? 18
+                                     : teethVar == "SLU_GRID_NO_GUARD" ? 19 : teethVar == "SLU_GRID_MANY_STEPS" ? 20
+                                     : teethVar == "SLU_GRID_BEFORE" ? 21 : 0;
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = false;
+    const auto d = tmp.getChildFile ("sliceui_test");
+    d.createDirectory();
+    d.getChildFile ("dl").createDirectory();
+    const double sr = 48000.0;
+    const juce::int64 len = 384000;
+    // Silence with six decaying noise bursts: four loud, two quiet (the slider has something to sort).
+    const juce::int64 burstAt[6] = { 24000, 72000, 144000, 192000, 264000, 312000 };
+    const float burstAmp[6] = { 0.8f, 0.8f, 0.7f, 0.12f, 0.8f, 0.06f };
+    juce::AudioBuffer<float> buf (1, (int) len);
+    buf.clear();
+    std::uint32_t rng = 12345u;
+    for (int b = 0; b < 6; ++b)
+        for (int i = 0; i < 6000; ++i)
+        {
+            rng = rng * 1664525u + 1013904223u;
+            const float n = (float) (rng >> 8) / (float) (1 << 24) * 2.0f - 1.0f;
+            buf.setSample (0, (int) burstAt[b] + i, burstAmp[b] * n * std::exp (-(float) i / 900.0f));
+        }
+    const auto wav = writeWav (d.getChildFile ("dl").getChildFile ("bursts.wav"), buf, sr);
+
+    std::string stored;
+    int exportCalls = 0;
+    bool lastAsTakes = true;
+    auto fresh = [&] (const std::string& text, TakeEdit::GridEdit hand = {}) -> std::unique_ptr<TakeEditorPanel>
+    {
+        auto p = std::make_unique<TakeEditorPanel>();
+        auto& panel = *p;
+        panel.setSize (1182, 760);
+        panel.onSetEdit = [] (const juce::File&, const TakeEdit::EditData&) { return true; };
+        panel.onApply = [] (const juce::File&, const TakeEdit::EditData&, const TakeEdit::EditOptions&, juce::String&) { return (juce::uint64) 0; };
+        panel.onReport = [] (juce::uint64, P::TakeEditReport&) { return false; };
+        panel.onSetGrid = [] (const juce::File&, const TakeEdit::GridEdit&) { return true; };
+        panel.onSetSlices = [&] (const juce::File&, const std::string& t) { stored = t; return true; };
+        panel.onPlanSlices = [&] (const juce::File&)
+        {
+            State st;
+            P::SlicePlan pl;
+            if (decode (stored, st))
+                pl.count = (int) st.s.size();
+            pl.overCap = SliceMarkers::overCap ((std::size_t) pl.count);
+            return pl;
+        };
+        panel.onExportSlices = [&] (const juce::File&, bool asTakes, juce::String&) { ++exportCalls; lastAsTakes = asTakes; return (juce::uint64) 77; };
+        panel.onClosed = [] {};
+        TakeEditorPanel::Take take;
+        take.temp = wav;
+        take.name = wav.getFileName();
+        take.slicesText = text;
+        take.gridEdit = hand;
+        panel.open (take);
+        for (int i = 0; i < 500 && ! panel.headerReadyForTest() && ! panel.peaksFailedForTest(); ++i)
+        {
+            juce::Thread::sleep (10);
+            panel.tick();
+        }
+        panel.tick();
+        return p;
+    };
+    auto pump = [] (TakeEditorPanel& panel, const std::function<bool()>& done, int maxMs)
+    {
+        for (int t = 0; t < maxMs && ! done(); t += 10)
+        {
+            juce::Thread::sleep (10);
+            panel.tick();
+        }
+        return done();
+    };
+    auto mev = [] (TakeEditorPanel& panel, juce::Point<int> pos, juce::ModifierKeys mods)
+    {
+        const auto t = juce::Time::getCurrentTime();
+        const auto fp = pos.toFloat();
+        return juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(), fp, mods, juce::MouseInputSource::defaultPressure,
+                                 juce::MouseInputSource::defaultOrientation, juce::MouseInputSource::defaultRotation, juce::MouseInputSource::defaultTiltX,
+                                 juce::MouseInputSource::defaultTiltY, &panel, &panel, t, fp, t, 1, false);
+    };
+    const juce::ModifierKeys left (juce::ModifierKeys::leftButtonModifier);
+    const juce::ModifierKeys leftAlt (juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::altModifier);
+    auto laneAt = [] (TakeEditorPanel& panel, juce::int64 frame) { return juce::Point<int> (panel.xOfFrameForTest (frame), panel.warpLaneForTest().getCentreY()); };
+    auto click = [&] (TakeEditorPanel& panel, juce::Point<int> pos, juce::ModifierKeys mods)
+    {
+        const auto e = mev (panel, pos, mods);
+        panel.mouseDown (e);
+        panel.mouseUp (e);
+    };
+    auto nearBurst = [&] (const State& st, int b)
+    {
+        for (const auto& m : st.s)
+            if (m.src >= burstAt[b] - 200 && m.src <= burstAt[b] + 1200)
+                return true;
+        return false;
+    };
+    auto hasFrame = [] (const State& st, juce::int64 lo, juce::int64 hi, bool pinnedOnly)
+    {
+        for (const auto& m : st.s)
+            if (m.src >= lo && m.src <= hi && (m.pinned || ! pinnedOnly))
+                return true;
+        return false;
+    };
+
+    {
+        // (a) The first SLICE press runs the detection once; the markers come from it.
+        auto pp = fresh ({});
+        auto& panel = *pp;
+        const bool offFirst = panel.slicesForTest().s.empty() && ! panel.onsetsReadyForTest() && panel.detectRunsForTest() == 0;
+        const int d0 = panel.undoDepthForTest();
+        panel.setSliceModeForTest (true);
+        const bool ready = pump (panel, [&] { return panel.onsetsReadyForTest(); }, 20000);
+        const auto& st = panel.slicesForTest();
+        int loudHit = 0;
+        for (int b : { 0, 1, 2, 4 })
+            loudHit += nearBurst (st, b) ? 1 : 0;
+        std::printf ("  (a) before SLICE clean %d; ready %d, %d onsets found, %d markers, loud bursts hit %d of 4, detection runs %d (want 1), steps +%d, stored %d chars\n",
+                     (int) offFirst, (int) ready, panel.onsetCountForTest(), (int) st.s.size(), loudHit, panel.detectRunsForTest(),
+                     panel.undoDepthForTest() - d0, (int) stored.size());
+        check (offFirst && ready && panel.detectRunsForTest() == 1, "sliceui (a): no detection before SLICE, one run after it");
+        check (loudHit == 4 && (int) st.s.size() >= 4, "sliceui (a): a marker sits on each of the four loud bursts");
+        check (panel.undoDepthForTest() - d0 == 1 && ! stored.empty(), "sliceui (a): the first placement is one undo step and is stored");
+    }
+    {
+        // (b) The slider filters the cached list: more sensitivity, more markers; a hand marker stays; no new detection.
+        auto pp = fresh ({});
+        auto& panel = *pp;
+        panel.setSliceModeForTest (true);
+        pump (panel, [&] { return panel.onsetsReadyForTest(); }, 20000);
+        const bool sliderOn = panel.sliceSensEnabledForTest();
+        panel.sliceLaneClickForTest (100000); // a hand marker between the bursts
+        panel.setSliceSensForTest (0.0);
+        const int c0 = (int) panel.slicesForTest().s.size();
+        const bool pinKept0 = hasFrame (panel.slicesForTest(), 100000, 100000, true);
+        panel.setSliceSensForTest (1.0);
+        const int c100 = (int) panel.slicesForTest().s.size();
+        panel.setSliceSensForTest (0.5);
+        const int c50 = (int) panel.slicesForTest().s.size();
+        const bool pinKept = hasFrame (panel.slicesForTest(), 100000, 100000, true);
+        std::printf ("  (b) slider enabled %d; markers at 0%% %d, 50%% %d, 100%% %d (want 0%% < 100%%, 50%% between); hand marker kept %d %d; detection runs %d (want 1)\n",
+                     (int) sliderOn, c0, c50, c100, (int) pinKept0, (int) pinKept, panel.detectRunsForTest());
+        check (sliderOn && c0 < c100 && c0 <= c50 && c50 <= c100, "sliceui (b): more sensitivity gives more markers (0 < 100, 50 between)");
+        check (c100 - c0 >= 2, "sliceui (b): the whole slider range moves the count by at least 2");
+        check (pinKept0 && pinKept, "sliceui (b): a marker placed by hand stays at every sensitivity");
+        check (panel.detectRunsForTest() == 1, "sliceui (b): moving the slider never runs the detection again");
+    }
+    {
+        // (c) Lane gestures with real mouse events: click adds, drag moves, Alt + click removes; one undo step each.
+        auto pp = fresh ({});
+        auto& panel = *pp;
+        panel.setSliceModeForTest (true);
+        pump (panel, [&] { return panel.onsetsReadyForTest(); }, 20000);
+        const int n0 = (int) panel.slicesForTest().s.size();
+        const int d0 = panel.undoDepthForTest();
+        click (panel, laneAt (panel, 220000), left);
+        const int n1 = (int) panel.slicesForTest().s.size();
+        const bool added = hasFrame (panel.slicesForTest(), 219000, 221000, true);
+        const int d1 = panel.undoDepthForTest();
+        // drag it to 240000: press on the flag, move, release
+        const auto from = laneAt (panel, 220000), to = laneAt (panel, 240000);
+        const auto dn = mev (panel, from, left);
+        panel.mouseDown (dn);
+        panel.mouseDrag (mev (panel, juce::Point<int> ((from.x + to.x) / 2, from.y), left));
+        panel.mouseDrag (mev (panel, to, left));
+        panel.mouseUp (mev (panel, to, left));
+        const bool moved = hasFrame (panel.slicesForTest(), 239000, 241000, true) && ! hasFrame (panel.slicesForTest(), 219000, 221000, false);
+        const int d2 = panel.undoDepthForTest();
+        // Alt + click removes it
+        click (panel, laneAt (panel, 240000), leftAlt);
+        const int n3 = (int) panel.slicesForTest().s.size();
+        const int d3 = panel.undoDepthForTest();
+        // a detected marker removed by hand is remembered
+        const auto firstDetected = panel.slicesForTest().s.empty() ? (juce::int64) -1 : panel.slicesForTest().s.front().src;
+        click (panel, laneAt (panel, firstDetected), leftAlt);
+        const int sup = (int) panel.slicesForTest().suppressed.size();
+        // slice mode off: a click in the lane is the warp lane's again
+        panel.setSliceModeForTest (false);
+        const int nOff0 = (int) panel.slicesForTest().s.size();
+        click (panel, laneAt (panel, 300000), left);
+        const int nOff1 = (int) panel.slicesForTest().s.size();
+        std::printf ("  (c) markers %d -> click %d (added %d, +%d step) -> drag moved %d (+%d step) -> Alt removes %d (+%d step); detected removed, suppressed %d (want 1); mode off click %d -> %d\n",
+                     n0, n1, (int) added, d1 - d0, (int) moved, d2 - d1, n3, d3 - d2, sup, nOff0, nOff1);
+        check (n1 == n0 + 1 && added && d1 - d0 == 1, "sliceui (c): a click in the lane adds a pinned marker there, one undo step");
+        check (moved && d2 - d1 == 1, "sliceui (c): dragging the flag moves the marker, the whole drag is one undo step");
+        check (n3 == n0 && d3 - d2 == 1, "sliceui (c): Alt + click removes the marker, one undo step");
+        check (sup == 1, "sliceui (c): a removed detected marker is remembered as suppressed");
+        check (nOff1 == nOff0, "sliceui (c): with SLICE off the lane adds no slice marker");
+    }
+    {
+        // (d) Export slices: needs markers; WAV only reaches the processor call; over the cap asks first.
+        auto pp = fresh ({});
+        auto& panel = *pp;
+        panel.setSliceModeForTest (true);
+        pump (panel, [&] { return panel.onsetsReadyForTest(); }, 20000);
+        panel.undoForTest(); // back to no markers
+        const bool offEmpty = ! panel.sliceExportEnabledForTest();
+        panel.redoForTest();
+        const bool onWith = panel.sliceExportEnabledForTest();
+        exportCalls = 0;
+        panel.setSliceWavOnlyForTest (true);
+        panel.exportSlicesForTest();
+        const bool wavOnly = exportCalls == 1 && ! lastAsTakes;
+        std::printf ("  (d1) export disabled with no markers %d, enabled with markers %d; WAV only: calls %d asTakes %d (want 1, 0)\n",
+                     (int) offEmpty, (int) onWith, exportCalls, (int) lastAsTakes);
+        check (offEmpty && onWith, "sliceui (d): Export slices is enabled only while there are markers");
+        check (wavOnly, "sliceui (d): with WAV only on, the export is asked for the files only");
+    }
+    {
+        auto pp = fresh ({});
+        auto& panel = *pp;
+        exportCalls = 0;
+        lastAsTakes = false;
+        panel.setSliceModeForTest (true);
+        pump (panel, [&] { return panel.onsetsReadyForTest(); }, 20000);
+        panel.exportSlicesForTest();
+        std::printf ("  (d2) default export: calls %d asTakes %d (want 1, 1)\n", exportCalls, (int) lastAsTakes);
+        check (exportCalls == 1 && lastAsTakes, "sliceui (d): by default the slices are made as new takes");
+    }
+    {
+        // Over the cap: the first press asks, the same press again goes ahead; a marker change asks again.
+        auto pp = fresh ({});
+        auto& panel = *pp;
+        panel.beginGestureForTest();
+        for (int i = 0; i < 130; ++i)
+            panel.slicesForTest().s.push_back ({ 1000 + 2500 * (std::int64_t) i, true });
+        panel.endGestureForTest();
+        exportCalls = 0;
+        panel.exportSlicesForTest();
+        const bool asked = exportCalls == 0 && panel.sliceCapArmedForTest();
+        const auto askedText = panel.sliceExportTextForTest();
+        const auto askedNote = panel.resultTextForTest();
+        panel.exportSlicesForTest();
+        const bool went = exportCalls == 1 && ! panel.sliceCapArmedForTest();
+        std::printf ("  (d3) 130 markers: first press calls %d armed %d, button '%s', note '%s'; second press calls %d\n",
+                     asked ? 0 : 1, (int) asked, askedText.toRawUTF8(), askedNote.toRawUTF8(), exportCalls);
+        check (asked && askedText.contains ("130") && askedNote.contains ("more than"), "sliceui (d): over 128 slices the first press asks and names the count");
+        check (went, "sliceui (d): pressing again for the same count goes ahead");
+    }
+    {
+        auto pp = fresh ({});
+        auto& panel = *pp;
+        panel.beginGestureForTest();
+        for (int i = 0; i < 130; ++i)
+            panel.slicesForTest().s.push_back ({ 1000 + 2500 * (std::int64_t) i, true });
+        panel.endGestureForTest();
+        exportCalls = 0;
+        panel.exportSlicesForTest();
+        panel.sliceLaneClickForTest (376000 + 500); // one more marker: the question is stale
+        const bool disarmed = ! panel.sliceCapArmedForTest();
+        panel.exportSlicesForTest();
+        std::printf ("  (d4) after one more marker: armed cleared %d, calls %d (want 1, 0)\n", (int) disarmed, exportCalls);
+        check (disarmed && exportCalls == 0, "sliceui (d): changing the markers after the question asks it again");
+    }
+    {
+        // (e) Through a real processor: detect, place, export as takes, then WAV only.
+        auto pr = std::make_unique<P>();
+        pr->setStableRoot (d.getChildFile ("stable"));
+        pr->setCollectionRoot (d.getChildFile ("coll"));
+        DawJob j;
+        j.localId = 1;
+        j.request.caption = "slice ui case";
+        j.request.expectedBackend = "sa3";
+        j.request.bpm = 120.0;
+        j.request.seed = 9800;
+        j.request.durationS = 8.0;
+        j.takeFiles.add (writeWav (d.getChildFile ("dl").getChildFile ("realbursts.wav"), buf, sr));
+        j.takeSeeds.add (9800);
+        pr->registerTakeAndWait (j, 0);
+        pr->waitTakeMeasureIdle();
+        HslinkTakeEntry entry;
+        for (const auto& t : pr->getTakes())
+            if (t.name == "realbursts.wav")
+                entry = t;
+        auto pp = std::make_unique<TakeEditorPanel>();
+        auto& panel = *pp;
+        panel.setSize (1182, 760);
+        panel.onSetEdit = [&] (const juce::File& f, const TakeEdit::EditData& e) { return pr->setTakeEdit (f, e); };
+        panel.onSetGrid = [&] (const juce::File& f, const TakeEdit::GridEdit& g) { return pr->setTakeGrid (f, g); };
+        panel.onSetSlices = [&] (const juce::File& f, const std::string& t) { return pr->setTakeSlices (f, t); };
+        panel.onApply = [&] (const juce::File& f, const TakeEdit::EditData& e, const TakeEdit::EditOptions& o, juce::String& why) { return pr->requestTakeEdit (f, e, o, &why); };
+        panel.onPlanSlices = [&] (const juce::File& f) { return pr->planSliceExport (f); };
+        panel.onExportSlices = [&] (const juce::File& f, bool asTakes, juce::String& why) { return pr->requestSliceExport (f, asTakes, &why); };
+        panel.onReport = [&] (juce::uint64 tk, P::TakeEditReport& r) { return pr->getTakeEditReport (tk, r); };
+        panel.onJobState = [&] (juce::uint64 tk) { return pr->getTakeEditState (tk); };
+        panel.onClosed = [] {};
+        TakeEditorPanel::Take take;
+        take.temp = entry.temp;
+        take.name = entry.name;
+        panel.open (take);
+        pump (panel, [&] { return panel.headerReadyForTest() || panel.peaksFailedForTest(); }, 5000);
+        panel.setSliceModeForTest (true);
+        const bool ready = pump (panel, [&] { return panel.onsetsReadyForTest(); }, 20000);
+        const int markersN = (int) panel.slicesForTest().s.size();
+        const int takes0 = (int) pr->getTakes().size();
+        panel.exportSlicesForTest();
+        const bool done1 = pump (panel, [&] { return ! panel.waitingForTest(); }, 30000);
+        const auto text1 = panel.resultTextForTest();
+        const int takes1 = (int) pr->getTakes().size();
+        std::printf ("  (e1) detected %d onsets, %d markers (ready %d); export as takes: done %d, '%s', takes %d -> %d (want +%d)\n",
+                     panel.onsetCountForTest(), markersN, (int) ready, (int) done1, text1.toRawUTF8(), takes0, takes1, markersN);
+        check (ready && markersN >= 4 && done1 && takes1 == takes0 + markersN && text1.startsWith ("Made ") && text1.contains ("new takes"),
+               "sliceui (e): Export slices makes a new take per slice and the line says so");
+        panel.setSliceWavOnlyForTest (true);
+        panel.exportSlicesForTest();
+        const bool done2 = pump (panel, [&] { return ! panel.waitingForTest(); }, 30000);
+        const auto text2 = panel.resultTextForTest();
+        const int takes2 = (int) pr->getTakes().size();
+        std::printf ("  (e2) WAV only: done %d, '%s', takes %d -> %d (want unchanged)\n", (int) done2, text2.toRawUTF8(), takes1, takes2);
+        check (done2 && takes2 == takes1 && text2.startsWith ("Wrote ") && text2.contains ("not listed"),
+               "sliceui (e): WAV only writes the files and lists no take");
+    }
+    {
+        // (h) Zoomed view: the lane gestures map through the zoomed window, not the whole take (the drag stays between its neighbours at about 72000 and 144000).
+        auto pp = fresh ({});
+        auto& panel = *pp;
+        panel.setSliceModeForTest (true);
+        pump (panel, [&] { return panel.onsetsReadyForTest(); }, 20000);
+        panel.zoomToSecondsForTest (2.0, 2.0); // frames 96000 .. 192000 of 384000
+        const auto vw = panel.viewForTest();
+        const double perPx = vw.framesPerPixel;
+        const int n0 = (int) panel.slicesForTest().s.size();
+        const int d0 = panel.undoDepthForTest();
+        click (panel, laneAt (panel, 120000), left);
+        const int n1 = (int) panel.slicesForTest().s.size();
+        juce::int64 got = -1;
+        for (const auto& m : panel.slicesForTest().s)
+            if (m.pinned)
+                got = m.src;
+        const auto from = laneAt (panel, 120000), to = laneAt (panel, 135000);
+        panel.mouseDown (mev (panel, from, left));
+        panel.mouseDrag (mev (panel, juce::Point<int> ((from.x + to.x) / 2, from.y), left));
+        panel.mouseDrag (mev (panel, to, left));
+        panel.mouseUp (mev (panel, to, left));
+        juce::int64 gotMoved = -1;
+        int pinnedN = 0;
+        for (const auto& m : panel.slicesForTest().s)
+            if (m.pinned)
+            {
+                gotMoved = m.src;
+                ++pinnedN;
+            }
+        click (panel, laneAt (panel, 135000), leftAlt);
+        const int n3 = (int) panel.slicesForTest().s.size();
+        const int dSteps = panel.undoDepthForTest() - d0;
+        std::printf ("  (h) zoom 2.0..4.0 s (view from frame %lld, %.0f frames per pixel): markers %d -> click %d at frame %lld (want 120000), drag to %lld (want 135000, %d pinned), Alt removes %d; %d steps (want 3)\n",
+                     (long long) vw.firstFrame, perPx, n0, n1, (long long) got, (long long) gotMoved, pinnedN, n3, dSteps);
+        const double tol = 3.0 * perPx;
+        check (n1 == n0 + 1 && std::abs ((double) (got - 120000)) <= tol, "sliceui (h): in a zoomed view a click adds the marker at the frame under the pointer");
+        check (pinnedN == 1 && std::abs ((double) (gotMoved - 135000)) <= tol, "sliceui (h): in a zoomed view the drag lands on the frame under the pointer");
+        check (n3 == n0 && dSteps == 3, "sliceui (h): in a zoomed view Alt + click removes the marker, add + drag + remove are 3 undo steps");
+    }
+    {
+        // (i) Slice mode hides the take's warp markers (flags in the lane, lines through the wave); they are kept, and come back.
+        std::string none;
+        auto pp = std::make_unique<TakeEditorPanel>();
+        auto& panel = *pp;
+        panel.setSize (1182, 760);
+        panel.onSetEdit = [] (const juce::File&, const TakeEdit::EditData&) { return true; };
+        panel.onSetSlices = [&] (const juce::File&, const std::string& t) { none = t; return true; };
+        panel.onSetGrid = [] (const juce::File&, const TakeEdit::GridEdit&) { return true; };
+        panel.onClosed = [] {};
+        TakeEditorPanel::Take take;
+        take.temp = wav;
+        take.name = wav.getFileName();
+        for (juce::int64 f : { (juce::int64) 0, (juce::int64) 100000, (juce::int64) 200000, (juce::int64) 384000 })
+        {
+            WarpMarkers::Marker m;
+            m.srcFrame = f;
+            m.dstFrame = f == 100000 ? 110000 : f;
+            take.warpMarkers.push_back (m);
+        }
+        panel.open (take);
+        pump (panel, [&] { return panel.headerReadyForTest(); }, 5000);
+        juce::Image img (juce::Image::RGB, 1182, 760, true);
+        auto draw = [&]
+        {
+            juce::Graphics g (img);
+            panel.paintEntireComponent (g, false);
+        };
+        draw();
+        const int fl0 = panel.warpFlagsDrawnForTest(), li0 = panel.warpLinesDrawnForTest();
+        panel.setSliceModeForTest (true);
+        draw();
+        const int fl1 = panel.warpFlagsDrawnForTest(), li1 = panel.warpLinesDrawnForTest();
+        const int kept = (int) panel.warpMarkersForTest().size();
+        panel.setSliceModeForTest (false);
+        draw();
+        const int fl2 = panel.warpFlagsDrawnForTest(), li2 = panel.warpLinesDrawnForTest();
+        std::printf ("  (i) warp markers kept %d; drawn flags/lines: SLICE off %d/%d, SLICE on %d/%d (want 0/0), off again %d/%d\n", kept, fl0, li0, fl1, li1, fl2, li2);
+        check (kept == 4 && fl0 == 4 && li0 >= 3 && fl2 == fl0 && li2 == li0, "sliceui (i): with SLICE off the warp markers are drawn (flags and lines), and again after it");
+        check (fl1 == 0 && li1 == 0, "sliceui (i): with SLICE on no warp flag or line is drawn, and the markers are kept");
+    }
+    {
+        // (k) Slice mode also hides the warp lane's cue text ("No host tempo: ...", drawn right of the readout line) and gives its width back to the readout; both come back.
+        auto pp = std::make_unique<TakeEditorPanel>();
+        auto& panel = *pp;
+        panel.setSize (1182, 760);
+        panel.onSetEdit = [] (const juce::File&, const TakeEdit::EditData&) { return true; };
+        panel.onSetSlices = [] (const juce::File&, const std::string&) { return true; };
+        panel.onSetGrid = [] (const juce::File&, const TakeEdit::GridEdit&) { return true; };
+        panel.onClosed = [] {};
+        TakeEditorPanel::Take take;
+        take.temp = wav;
+        take.name = wav.getFileName();
+        for (juce::int64 f : { (juce::int64) 0, (juce::int64) 100000, (juce::int64) 384000 })
+        {
+            WarpMarkers::Marker m;
+            m.srcFrame = f;
+            m.dstFrame = f;
+            take.warpMarkers.push_back (m);
+        }
+        panel.open (take);
+        pump (panel, [&] { return panel.headerReadyForTest(); }, 5000);
+        juce::Image img (juce::Image::RGB, 1182, 760, true);
+        auto draw = [&]
+        {
+            juce::Graphics g (img);
+            panel.paintEntireComponent (g, false);
+        };
+        draw();
+        const int wFull = panel.readoutWidthForTest();
+        panel.setWarpHostNoteForTest ("No host tempo: Warp to host needs a DAW");
+        draw();
+        const int cue0 = panel.laneCuesDrawnForTest(), w0 = panel.readoutWidthForTest();
+        panel.setSliceModeForTest (true);
+        draw();
+        const int cue1 = panel.laneCuesDrawnForTest(), w1 = panel.readoutWidthForTest();
+        panel.setSliceModeForTest (false);
+        draw();
+        const int cue2 = panel.laneCuesDrawnForTest(), w2 = panel.readoutWidthForTest();
+        std::printf ("  (k) lane cue drawn: SLICE off %d, on %d (want 0), off again %d; readout width: no cue %d, cue %d, SLICE on %d (want %d), off again %d\n", cue0, cue1, cue2, wFull, w0, w1, wFull, w2);
+        check (cue0 == 1 && cue2 == 1 && w0 < wFull && w2 == w0, "sliceui (k): with SLICE off the host-tempo cue is drawn and the readout gives it room, and again after it");
+        check (cue1 == 0 && w1 == wFull, "sliceui (k): with SLICE on the cue is not drawn and the readout has its full width");
+    }
+    {
+        // (j) Slice preview: a press on a flag let go without moving plays that slice once (marker to the next marker, or the end of the kept take);
+        // a real drag moves the marker and plays nothing. Stub audition callback: the arguments it gets are checked.
+        struct Call { juce::int64 start = -1, end = -1, len = -1; bool loop = true; };
+        std::vector<Call> calls;
+        auto pp = fresh ({});
+        auto& panel = *pp;
+        panel.onAuditionPlay = [&] (const juce::File&, juce::int64 a, juce::int64 b, juce::int64 l, bool lp) { calls.push_back ({ a, b, l, lp }); };
+        panel.setSliceModeForTest (true);
+        pump (panel, [&] { return panel.onsetsReadyForTest(); }, 20000);
+        panel.sliceLaneClickForTest (100000);
+        panel.sliceLaneClickForTest (350000);
+        int midIdx = -1, lastIdx = -1;
+        const auto& sl = panel.slicesForTest().s;
+        for (std::size_t i = 0; i < sl.size(); ++i)
+        {
+            if (sl[i].pinned && sl[i].src == 100000)
+                midIdx = (int) i;
+            if (sl[i].pinned && sl[i].src == 350000)
+                lastIdx = (int) i;
+        }
+        const bool idxOk = midIdx >= 0 && lastIdx == (int) sl.size() - 1 && (std::size_t) midIdx + 1 < sl.size();
+        const juce::int64 midStart = idxOk ? sl[(std::size_t) midIdx].src : -1, midEnd = idxOk ? sl[(std::size_t) midIdx + 1].src : -1;
+        const int d0 = panel.undoDepthForTest();
+        // 1) a click (down, up, no move) on the middle flag
+        auto at = laneAt (panel, midStart);
+        panel.mouseDown (mev (panel, at, left));
+        panel.mouseUp (mev (panel, at, left));
+        const size_t c1 = calls.size();
+        const Call k1 = c1 ? calls.back() : Call {};
+        // 2) a click with a 2 px jitter still plays it and leaves the marker where it was
+        calls.clear();
+        panel.mouseDown (mev (panel, at, left));
+        panel.mouseDrag (mev (panel, juce::Point<int> (at.x + 2, at.y), left));
+        panel.mouseUp (mev (panel, juce::Point<int> (at.x + 2, at.y), left));
+        const size_t c2 = calls.size();
+        const juce::int64 afterJitter = panel.slicesForTest().s[(std::size_t) midIdx].src;
+        // 3) the last flag: plays to the end of the take
+        calls.clear();
+        auto atLast = laneAt (panel, 350000);
+        panel.mouseDown (mev (panel, atLast, left));
+        panel.mouseUp (mev (panel, atLast, left));
+        const size_t c3 = calls.size();
+        const Call k3 = c3 ? calls.back() : Call {};
+        const int dClicks = panel.undoDepthForTest() - d0;
+        // 4) a real drag (20 px) moves the marker and plays nothing
+        calls.clear();
+        const auto to = juce::Point<int> (at.x + 20, at.y);
+        panel.mouseDown (mev (panel, at, left));
+        panel.mouseDrag (mev (panel, juce::Point<int> (at.x + 10, at.y), left));
+        panel.mouseDrag (mev (panel, to, left));
+        panel.mouseUp (mev (panel, to, left));
+        const size_t c4 = calls.size();
+        const juce::int64 afterDrag = panel.slicesForTest().s[(std::size_t) midIdx].src;
+        std::printf ("  (j) slice %d: %lld..%lld; click plays %zu x (%lld..%lld, len %lld, loop %d), jitter plays %zu x and the marker stays at %lld; last flag plays %zu x (%lld..%lld, want ..384000); %d undo steps from clicks (want 0); drag moves it to %lld and plays %zu x (want 0)\n",
+                     midIdx, (long long) midStart, (long long) midEnd, c1, (long long) k1.start, (long long) k1.end, (long long) k1.len, (int) k1.loop, c2,
+                     (long long) afterJitter, c3, (long long) k3.start, (long long) k3.end, dClicks, (long long) afterDrag, c4);
+        check (idxOk && c1 == 1 && k1.start == midStart && k1.end == midEnd && k1.len == len && ! k1.loop,
+               "sliceui (j): a click on a slice flag plays that slice once, from its marker to the next marker, no loop");
+        check (c2 == 1 && afterJitter == midStart, "sliceui (j): a click with a 2 px jitter still plays and does not nudge the marker");
+        check (c3 == 1 && k3.start == 350000 && k3.end == len, "sliceui (j): the last slice plays to the end of the take");
+        check (dClicks == 0, "sliceui (j): playing a slice is not an undo step");
+        check (afterDrag > midStart + 1000 && c4 == 0, "sliceui (j): a real drag moves the marker and plays nothing");
+    }
+    {
+        // (l) Slice by grid: By beat / By bar put pinned markers on the grid lines of the take, replacing the old ones, as one undo step; no grid = refused.
+        TakeEdit::GridEdit hand;
+        hand.set = true;
+        hand.bpm = 120.0;
+        hand.downbeatSec = 0.25;
+        auto pp = fresh ({}, hand);
+        auto& panel = *pp;
+        panel.setSliceModeForTest (true);
+        pump (panel, [&] { return panel.onsetsReadyForTest(); }, 20000);
+        panel.sliceLaneClickForTest (100000); // a hand marker that the grid must replace
+        const std::size_t nOld = panel.slicesForTest().s.size();
+        const auto gridNow = panel.gridForTest();
+        const bool usable = panel.gridUsableForTest();
+        const bool enabledOn = panel.sliceBeatButtonForTest().isEnabled() && panel.sliceBarButtonForTest().isEnabled();
+        const int d0 = panel.undoDepthForTest();
+        const int placedBeat = panel.sliceByGridForTest (1.0);
+        const auto beatSt = panel.slicesForTest();
+        const int dBeat = panel.undoDepthForTest() - d0;
+        bool posOk = beatSt.s.size() == 16, allPinned = ! beatSt.s.empty();
+        std::int64_t worst = 0;
+        for (std::size_t i = 0; i < beatSt.s.size(); ++i)
+        {
+            const auto want = TakeEditorMath::beatFrame (gridNow, sr, (double) i);
+            worst = std::max<std::int64_t> (worst, std::llabs (beatSt.s[i].src - want));
+            posOk = posOk && beatSt.s[i].src == want;
+            allPinned = allPinned && beatSt.s[i].pinned;
+        }
+        State storedSt;
+        const bool storedOk = decode (stored, storedSt) && storedSt.s.size() == beatSt.s.size();
+        // By bar, through the real button: 4 markers, 4 beats apart, and the beat markers are gone
+        const int d1 = panel.undoDepthForTest();
+        panel.sliceBarButtonForTest().onClick(); // the button's own handler (triggerClick is posted, not run here)
+        const auto barSt = panel.slicesForTest();
+        const int dBar = panel.undoDepthForTest() - d1;
+        const juce::int64 barWant[4] = { 12000, 108000, 204000, 300000 };
+        bool barOk = barSt.s.size() == 4;
+        for (std::size_t i = 0; i < 4 && i < barSt.s.size(); ++i)
+            barOk = barOk && barSt.s[i].src == barWant[i] && barSt.s[i].pinned;
+        // one Undo brings the beat markers back, a second the old markers
+        panel.undoForTest();
+        const std::size_t afterUndo1 = panel.slicesForTest().s.size();
+        panel.undoForTest();
+        const std::size_t afterUndo2 = panel.slicesForTest().s.size();
+        std::printf ("  (l) grid usable %d (%.1f bpm, downbeat %.3f), buttons enabled %d; %zu old markers; By beat placed %d (want 16), first %lld last %lld (want 12000 / 372000), worst miss %lld frames, all pinned %d, steps +%d (want 1), stored %zu; By bar %zu markers at %lld %lld %lld %lld (want 12000 108000 204000 300000), steps +%d; undo -> %zu then %zu markers (want 16 then %zu)\n",
+                     (int) usable, gridNow.bpm, gridNow.downbeatSec, (int) enabledOn, nOld, placedBeat,
+                     beatSt.s.empty() ? -1LL : (long long) beatSt.s.front().src, beatSt.s.empty() ? -1LL : (long long) beatSt.s.back().src, (long long) worst,
+                     (int) allPinned, dBeat, storedSt.s.size(),
+                     barSt.s.size(), barSt.s.size() > 0 ? (long long) barSt.s[0].src : -1LL, barSt.s.size() > 1 ? (long long) barSt.s[1].src : -1LL,
+                     barSt.s.size() > 2 ? (long long) barSt.s[2].src : -1LL, barSt.s.size() > 3 ? (long long) barSt.s[3].src : -1LL, dBar, afterUndo1, afterUndo2, nOld);
+        check (usable && enabledOn && nOld >= 2, "sliceui (l): a take with a hand grid and SLICE on has the By beat and By bar buttons enabled, and old markers to replace");
+        check (placedBeat == 16 && posOk && worst == 0, "sliceui (l): By beat puts a marker on each of the 16 beat lines, at the frames of the ruler");
+        check (allPinned && storedOk, "sliceui (l): the grid markers are pinned and stored");
+        check (dBeat == 1 && dBar == 1, "sliceui (l): each press is one undo step");
+        check (barOk, "sliceui (l): By bar puts 4 markers 4 beats apart and drops the beat markers");
+        check (afterUndo1 == 16 && afterUndo2 == nOld, "sliceui (l): Undo steps back through the bar, beat and old markers");
+        // a downbeat later than the first line: lines before it are still on the grid (frame 4800 + 24000 k)
+        TakeEdit::GridEdit late;
+        late.set = true;
+        late.bpm = 120.0;
+        late.downbeatSec = 5.1;
+        auto p2 = fresh ({}, late);
+        p2->setSliceModeForTest (true);
+        const int placedLate = p2->sliceByGridForTest (1.0);
+        const auto& ls = p2->slicesForTest().s;
+        const bool lateOk = placedLate == 16 && ! ls.empty() && ls.front().src == 4800 && ls.back().src == 4800 + 15 * 24000;
+        std::printf ("  (l) downbeat 5.1 s: %d markers, first %lld last %lld (want 16, 4800, 364800)\n", placedLate,
+                     ls.empty() ? -1LL : (long long) ls.front().src, ls.empty() ? -1LL : (long long) ls.back().src);
+        check (lateOk, "sliceui (l): a downbeat past the first line still gives every line from the start of the take");
+        // no grid: refused, markers and undo depth unchanged, the line says why
+        auto p3 = fresh ({});
+        auto& noGrid = *p3;
+        noGrid.setSliceModeForTest (true);
+        pump (noGrid, [&] { return noGrid.onsetsReadyForTest(); }, 20000);
+        const bool noUsable = noGrid.gridUsableForTest();
+        const auto before = noGrid.slicesForTest();
+        const int dn0 = noGrid.undoDepthForTest();
+        const int placedNo = noGrid.sliceByGridForTest (4.0);
+        const bool same = sameState (before, noGrid.slicesForTest());
+        const int dnSteps = noGrid.undoDepthForTest() - dn0;
+        const auto line = noGrid.resultTextForTest();
+        std::printf ("  (l) no grid: usable %d (want 0), By bar placed %d (want 0), markers %zu -> %zu, steps +%d (want 0), line \"%s\"\n",
+                     (int) noUsable, placedNo, before.s.size(), noGrid.slicesForTest().s.size(), dnSteps, line.toRawUTF8());
+        check (! noUsable && placedNo == 0 && same && dnSteps == 0, "sliceui (l): with no usable grid the press changes nothing and is no undo step");
+        check (line.containsIgnoreCase ("grid"), "sliceui (l): the result line says there is no grid to slice on");
+    }
+    TakeEditorPanel::testSliceMutant = 0;
+    P::tempoMeasureEnabled = savedMeasure;
+    d.deleteRecursively();
+}
+
+// sliceexport (row 57e25819, slice 4b): HotStepLinkProcessor::requestSliceExport and
+// planSliceExport on real files. Teeth (HSLINK_TEETH): SE_NO_LEVEL, SE_NO_FADE, SE_KEEP_TEMPO,
+// SE_WAV_LISTS, SE_NO_LIST, SE_OVERWRITE.
+static void testSliceExport (const juce::File& tmp)
+{
+    using P = HotStepLinkProcessor;
+    using namespace SliceMarkers;
+    const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    std::printf ("Slice export: new takes, WAV only, level, fades, names, crop, cap (teeth: %s)%c", teethVar.isEmpty() ? "none" : teethVar.toRawUTF8(), 10);
+    P::testSliceMutant = teethVar == "SE_NO_LEVEL" ? 1 : teethVar == "SE_NO_FADE" ? 2 : teethVar == "SE_KEEP_TEMPO" ? 3
+                       : teethVar == "SE_WAV_LISTS" ? 4 : teethVar == "SE_NO_LIST" ? 5 : teethVar == "SE_OVERWRITE" ? 6 : 0;
+    const bool savedMeasure = P::tempoMeasureEnabled.load();
+    P::tempoMeasureEnabled = false;
+    const auto dir = tmp.getChildFile ("sliceexport_test");
+    dir.createDirectory();
+    const double sr = 48000.0;
+    const juce::int64 len = 384000;
+    // A rising ramp, so a reversed slice reads back differently and a gain shows in the value.
+    juce::AudioBuffer<float> ramp (1, (int) len);
+    for (int i = 0; i < (int) len; ++i)
+        ramp.setSample (0, i, 0.1f + 0.8f * (float) i / (float) len);
+    auto p = std::make_unique<P>();
+    p->setStableRoot (dir.getChildFile ("stable"));
+    p->setCollectionRoot (dir.getChildFile ("coll"));
+    auto reg = [&] (int id, const char* name)
+    {
+        DawJob j;
+        j.localId = id;
+        j.request.caption = "slice export case";
+        j.request.expectedBackend = "sa3";
+        j.request.bpm = 120.0;
+        j.request.seed = 9700 + id;
+        j.request.durationS = 8.0;
+        dir.getChildFile ("dl").createDirectory();
+        const auto f = writeWav (dir.getChildFile ("dl").getChildFile (name), ramp, sr);
+        j.takeFiles.add (f);
+        j.takeSeeds.add (9700 + id);
+        p->registerTakeAndWait (j, 0);
+        p->waitTakeMeasureIdle();
+    };
+    auto entryOf = [&] (const juce::String& n)
+    {
+        for (const auto& t : p->getTakes())
+            if (t.name == n)
+                return t;
+        return HslinkTakeEntry();
+    };
+    auto readWav = [] (const juce::File& f, juce::AudioBuffer<float>& b)
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (new juce::FileInputStream (f), true));
+        if (rd == nullptr)
+            return (juce::int64) -1;
+        b.setSize (1, (int) rd->lengthInSamples);
+        rd->read (&b, 0, (int) rd->lengthInSamples, 0, true, false);
+        return rd->lengthInSamples;
+    };
+    auto markers = [] (std::initializer_list<std::int64_t> at)
+    {
+        State st;
+        for (auto a : at)
+            st.s.push_back ({ a, true });
+        return encode (st);
+    };
+    struct Run { juce::uint64 ticket = 0; bool got = false; P::TakeEditReport rep; juce::String why; };
+    auto runExport = [&] (const HslinkTakeEntry& t, bool asTakes)
+    {
+        Run r;
+        r.ticket = p->requestSliceExport (t.temp, asTakes, &r.why);
+        p->waitTakeEditIdle();
+        r.got = r.ticket != 0 && p->getTakeEditReport (r.ticket, r.rep);
+        return r;
+    };
+    auto listLen = [&] { return (int) p->getTakes().size(); };
+
+    // A: four markers, new takes. The take also has a measured tempo, which a slice must not inherit.
+    reg (1, "loopA.wav");
+    auto srcA = entryOf ("loopA.wav");
+    p->setTakeSlices (srcA.temp, markers ({ 24000, 48000, 72000, 96000 }));
+    TempoMeasure::Result tm;
+    tm.valid = true;
+    tm.bpm = 120.0;
+    tm.level = TempoMeasure::Level::high;
+    p->storeTakeTempoForTest (srcA.temp, tm);
+    srcA = entryOf ("loopA.wav");
+    const auto planA = p->planSliceExport (srcA.temp);
+    std::printf ("  (plan) A: %d slices, over cap %d (want 4, 0)\n", planA.count, (int) planA.overCap);
+    check (planA.count == 4 && ! planA.overCap, "sliceexport (plan): 4 markers plan 4 slices, not over the cap");
+    const int before = listLen();
+    const auto ra = runExport (srcA, true);
+    const std::int64_t wantLen[4] = { 24000, 24000, 24000, 288000 };
+    int lenOk = 0, nameOk = 0, listedOk = 0;
+    juce::AudioBuffer<float> sb;
+    float first0 = 9.0f, mid = 0.0f, last0 = 9.0f;
+    for (int i = 0; i < 4; ++i)
+    {
+        const auto nm = juce::String ("loopA_s0") + juce::String (i + 1) + ".wav";
+        const auto f = srcA.temp.getSiblingFile (nm);
+        if (readWav (f, sb) == wantLen[i])
+            ++lenOk;
+        if (ra.got && i < ra.rep.sliceFiles.size() && ra.rep.sliceFiles[i] == nm)
+            ++nameOk;
+        if (i == 0 && sb.getNumSamples() > 400)
+        {
+            first0 = sb.getSample (0, 0);
+            mid = sb.getSample (0, 12000);
+            last0 = sb.getSample (0, sb.getNumSamples() - 1);
+        }
+    }
+    std::printf ("  (A) ticket %d report %d: count %d written %d listed %d; lengths ok %d of 4 (want 24000 24000 24000 288000); names ok %d of 4; takes %d -> %d\n",
+                 (int) ra.ticket, (int) ra.got, ra.rep.sliceCount, ra.rep.sliceWritten, ra.rep.sliceListed, lenOk, nameOk, before, listLen());
+    check (ra.got && ra.rep.ok && ra.rep.sliceCount == 4 && ra.rep.sliceWritten == 4 && lenOk == 4 && nameOk == 4,
+           "sliceexport (A): 4 slices written, left to right, each with the length of its marker span");
+    check (ra.rep.sliceListed == 4 && listLen() == before + 4, "sliceexport (A): each slice is listed as a new take");
+    for (int i = 0; i < 4; ++i)
+    {
+        const auto e = entryOf (juce::String ("loopA_s0") + juce::String (i + 1) + ".wav");
+        if (e.number > srcA.number && e.tempoState == HslinkTakeEntry::tempoNotMeasured && e.tempo.bpm == 0.0 && e.estimatedBpm == 0.0
+            && e.slicesText.empty() && e.edit.isEmpty() && ! e.external)
+            ++listedOk;
+    }
+    const auto srcAfter = entryOf ("loopA.wav");
+    std::printf ("  (A) new takes numbered above the source and not measured, no tempo, no slices: %d of 4 (want 4); source still measured at %.1f with %d chars of slices\n",
+                 listedOk, srcAfter.tempo.bpm, (int) srcAfter.slicesText.size());
+    check (listedOk == 4, "sliceexport (A): new takes are numbered, not measured, no bpm tag, no slice markers");
+    check (srcAfter.tempoState == HslinkTakeEntry::tempoMeasured && srcAfter.tempo.bpm == 120.0 && ! srcAfter.slicesText.empty(),
+           "sliceexport (A): the source take keeps its tempo and its markers");
+    // Fades: 2 ms = 96 frames at both ends, the middle untouched.
+    const float wantMid = 0.1f + 0.8f * (float) (24000 + 12000) / (float) len;
+    std::printf ("  (fade) slice 1 first sample %.5f (want about 0), middle %.5f (want %.5f), last %.5f (want about 0)\n", first0, mid, wantMid, last0);
+    check (std::abs (first0) < 0.01f && std::abs (last0) < 0.01f && std::abs (mid - wantMid) < 0.001f,
+           "sliceexport (fade): the slice starts and ends at silence and the middle is as in the take");
+
+    // B: gain and reverse of the take go into every slice.
+    reg (2, "loopB.wav");
+    auto srcB = entryOf ("loopB.wav");
+    p->setTakeSlices (srcB.temp, markers ({ 24000, 48000 }));
+    TakeEdit::EditData lv;
+    lv.gainDb = -6.0;
+    lv.reverse = true;
+    p->setTakeEdit (srcB.temp, lv);
+    const auto rb = runExport (srcB, true);
+    juce::AudioBuffer<float> bb;
+    readWav (srcB.temp.getSiblingFile ("loopB_s01.wav"), bb);
+    const float gainLin = (float) juce::Decibels::decibelsToGain (-6.0);
+    const float wantB = gainLin * (0.1f + 0.8f * (float) (48000 - 1000) / (float) len); // reversed: 1000 frames in is frame 47000
+    const float gotB = bb.getNumSamples() > 1000 ? bb.getSample (0, 1000) : -1.0f;
+    std::printf ("  (B) written %d; slice 1 sample 1000 = %.5f (want %.5f: gain -6 dB and reversed; unchanged would be %.5f)\n",
+                 rb.rep.sliceWritten, gotB, wantB, 0.1f + 0.8f * 25000.0f / (float) len);
+    check (rb.rep.sliceWritten == 2 && std::abs (gotB - wantB) < 0.002f, "sliceexport (B): the take's gain and reverse are in every slice");
+
+    // C: WAV only lists nothing, and a second export never overwrites a name.
+    const auto sizeFirst = srcA.temp.getSiblingFile ("loopA_s01.wav").getSize();
+    const int beforeC = listLen();
+    const auto rc = runExport (srcAfter, false);
+    const auto again = srcA.temp.getSiblingFile ("loopA_s01-2.wav");
+    const auto sizeAfter = srcA.temp.getSiblingFile ("loopA_s01.wav").getSize();
+    std::printf ("  (C) WAV only: written %d listed %d takes %d -> %d (want 4 0 same); second names '%s' file there %d; first file %lld -> %lld bytes (want same)\n",
+                 rc.rep.sliceWritten, rc.rep.sliceListed, beforeC, listLen(), rc.rep.sliceFiles.size() > 0 ? rc.rep.sliceFiles[0].toRawUTF8() : "-",
+                 (int) again.existsAsFile(), (long long) sizeFirst, (long long) sizeAfter);
+    check (rc.rep.sliceWritten == 4 && rc.rep.sliceListed == 0 && listLen() == beforeC && ! rc.rep.sliceAsTakes,
+           "sliceexport (C): WAV only writes the files and lists no take");
+    check (again.existsAsFile() && sizeFirst == sizeAfter && sizeFirst > 0, "sliceexport (C): a name that is taken gets -2, the first file is not overwritten");
+    // The names of the WAV-only run are on disk but not listed: a third run must go on to -3.
+    const auto rc3 = runExport (srcAfter, false);
+    const auto third = srcA.temp.getSiblingFile ("loopA_s01-3.wav");
+    std::printf ("  (C) third run: written %d, first name '%s', file there %d (want 4, loopA_s01-3.wav, 1)\n", rc3.rep.sliceWritten,
+                 rc3.rep.sliceFiles.size() > 0 ? rc3.rep.sliceFiles[0].toRawUTF8() : "-", (int) third.existsAsFile());
+    check (rc3.rep.sliceWritten == 4 && third.existsAsFile() && rc3.rep.sliceFiles.size() > 0 && rc3.rep.sliceFiles[0] == "loopA_s01-3.wav",
+           "sliceexport (C): a name taken on disk but not listed is not reused either");
+
+    // D: the crop of the take cuts the slices.
+    reg (3, "loopC.wav");
+    auto srcC = entryOf ("loopC.wav");
+    p->setTakeSlices (srcC.temp, markers ({ 24000, 48000, 72000, 96000 }));
+    TakeEdit::EditData cr;
+    cr.cropStart = 40000;
+    cr.cropEnd = 80000;
+    p->setTakeEdit (srcC.temp, cr);
+    const auto planC = p->planSliceExport (srcC.temp);
+    const auto rd = runExport (srcC, false);
+    juce::AudioBuffer<float> cb;
+    const auto l1 = readWav (srcC.temp.getSiblingFile ("loopC_s01.wav"), cb);
+    const auto l2 = readWav (srcC.temp.getSiblingFile ("loopC_s02.wav"), cb);
+    const auto l3 = readWav (srcC.temp.getSiblingFile ("loopC_s03.wav"), cb);
+    std::printf ("  (D) crop 40000..80000: plan %d, written %d, lengths %lld %lld %lld (want 3, 3, 8000 24000 8000)\n",
+                 planC.count, rd.rep.sliceWritten, (long long) l1, (long long) l2, (long long) l3);
+    check (planC.count == 3 && rd.rep.sliceWritten == 3 && l1 == 8000 && l2 == 24000 && l3 == 8000,
+           "sliceexport (D): slices follow the crop, the first and last cut to it");
+
+    // E: more than 128 slices: planned and reported as over the cap, still exported.
+    reg (4, "loopE.wav");
+    auto srcE = entryOf ("loopE.wav");
+    State many;
+    for (int i = 0; i < 130; ++i)
+        many.s.push_back ({ 1000 + 2000 * (std::int64_t) i, true });
+    p->setTakeSlices (srcE.temp, encode (many));
+    const auto planE = p->planSliceExport (srcE.temp);
+    State exact;
+    for (int i = 0; i < 128; ++i)
+        exact.s.push_back ({ 1000 + 2000 * (std::int64_t) i, true });
+    reg (5, "loopF.wav");
+    auto srcF = entryOf ("loopF.wav");
+    p->setTakeSlices (srcF.temp, encode (exact));
+    const auto planF = p->planSliceExport (srcF.temp);
+    const auto re = runExport (srcE, false);
+    std::printf ("  (E) 130 markers: plan %d over cap %d; 128 markers: plan %d over cap %d; export written %d over cap %d first '%s' (want 130 1; 128 0; 130 1 _s001)\n",
+                 planE.count, (int) planE.overCap, planF.count, (int) planF.overCap, re.rep.sliceWritten, (int) re.rep.sliceOverCap,
+                 re.rep.sliceFiles.size() > 0 ? re.rep.sliceFiles[0].toRawUTF8() : "-");
+    check (planE.count == 130 && planE.overCap && planF.count == 128 && ! planF.overCap, "sliceexport (E): the plan flags 130 slices and not 128");
+    check (re.rep.sliceWritten == 130 && re.rep.sliceOverCap && re.rep.sliceFiles.size() > 0 && re.rep.sliceFiles[0] == "loopE_s001.wav",
+           "sliceexport (E): 130 slices are exported, reported over the cap, with three digit names");
+
+    // F: no markers, and a file that is not listed.
+    reg (6, "loopG.wav");
+    const auto srcG = entryOf ("loopG.wav");
+    juce::String whyG, whyH;
+    const auto tg = p->requestSliceExport (srcG.temp, true, &whyG);
+    const auto th = p->requestSliceExport (dir.getChildFile ("ghost.wav"), true, &whyH);
+    const auto planG = p->planSliceExport (srcG.temp);
+    std::printf ("  (F) no markers: ticket %d '%s' plan %d; unlisted file: ticket %d '%s' (want 0 0 0)\n",
+                 (int) tg, whyG.toRawUTF8(), planG.count, (int) th, whyH.toRawUTF8());
+    check (tg == 0 && whyG.contains ("slice markers") && planG.count == 0 && planG.why.contains ("slice markers") && th == 0 && whyH.contains ("no longer listed"),
+           "sliceexport (F): a take with no markers and a file that is not listed are refused with a reason");
+
+    P::testSliceMutant = 0;
+    P::tempoMeasureEnabled = savedMeasure;
+    p.reset();
+    dir.deleteRecursively();
+}
+
 // takestate (C1): the take list, its edits, grid, warp and stars survive a plugin
 // state round trip; a missing WAV is flagged; bad Takes children are ignored; the warp
 // survives a take editor close and reopen. Teeth: TS_NO_WRITE, TS_OPEN_WIPES_WARP.
@@ -36690,6 +41337,8 @@ static void testTakeState (const juce::File& tmp)
     P::testNoTakesWrite = teethVar == "TS_NO_WRITE";
     P::testSkipExternalTakes = teethVar == "TS_SKIP_EXTERNAL";
     TakeEditorPanel::testOpenWipesWarp = teethVar == "TS_OPEN_WIPES_WARP";
+    P::testNoSlicesWrite = teethVar == "SL_STATE_NO_WRITE";
+    P::testSlicesLoadUnchecked = teethVar == "SL_LOAD_NO_DECODE";
     const bool savedMeasure = P::tempoMeasureEnabled.load();
     P::tempoMeasureEnabled = false;
     const auto root = tmp.getChildFile ("takestate_test");
@@ -36758,6 +41407,7 @@ static void testTakeState (const juce::File& tmp)
             p->setTakeGrid (l[0].temp, g);
             std::vector<WarpMarkers::Marker> w { { 0, 0 }, { 12000, 11000 }, { 24000, 24000 } };
             p->setTakeWarp (l[1].temp, w, true, 0.0);
+            p->setTakeSlices (l[0].temp, SliceMarkers::encode (sliceFixture()));
             p->setStarred (l[2].stable, true);
         }
         p->apvts.getParameter ("levelMatch")->setValueNotifyingHost (1.0f);
@@ -36813,6 +41463,50 @@ static void testTakeState (const juce::File& tmp)
         check (before.size() == 3 && after.size() == 3 && order, "takestate (a): a fresh processor lists the same 3 takes in the same order");
         check (edits && grid, "takestate (a): crop/loop points and the hand grid come back");
         check (warp && star && flags, "takestate (a): hand warp markers (frames) and the star come back; no take flagged missing");
+        const bool sl = after.size() == 3 && after[0].slicesText == SliceMarkers::encode (sliceFixture()) && after[1].slicesText.empty() && after[2].slicesText.empty();
+        std::printf ("  (a) slices text of take 0 after the round trip: '%s'; takes 1 and 2 empty: %d\n", after.empty() ? "" : after[0].slicesText.c_str(),
+                     after.size() == 3 ? (int) (after[1].slicesText.empty() && after[2].slicesText.empty()) : 0);
+        check (sl, "takestate (a): the slice markers of take 0 come back, the other takes have none");
+        {
+            // A saved text that does not decode is refused when set.
+            auto lp = p->getTakes();
+            const bool refused = lp.size() == 3 && ! p->setTakeSlices (lp[0].temp, "S1|0.5|100:1,100:0|") && p->getTakes()[0].slicesText == SliceMarkers::encode (sliceFixture());
+            check (refused, "takestate (a): setTakeSlices refuses text that does not decode and keeps the old slices");
+        }
+        {
+            // A saved state whose slc text is corrupt: the take loads without slices, nothing else about it changes.
+            const char* badTexts[] = { "S1|0.5|100:1,100:0|", "garbage", "S2|0.5||" };
+            int dropped = 0, intact = 0, patchedAll = 0;
+            for (const char* bt : badTexts)
+            {
+                juce::MemoryBlock mb;
+                p->getStateInformation (mb);
+                int patched = 0;
+                if (auto xml = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize()))
+                {
+                    std::function<void (juce::XmlElement&)> walk = [&] (juce::XmlElement& el)
+                    {
+                        if (el.hasAttribute ("slc"))
+                        {
+                            el.setAttribute ("slc", bt);
+                            ++patched;
+                        }
+                        for (int ci = 0; ci < el.getNumChildElements(); ++ci)
+                            walk (*el.getChildElement (ci));
+                    };
+                    walk (*xml);
+                    juce::AudioProcessor::copyXmlToBinary (*xml, mb);
+                }
+                patchedAll += patched == 1 ? 1 : 0;
+                auto q2 = load (dir, mb.getData(), (int) mb.getSize());
+                const auto a2 = q2->getTakes();
+                dropped += a2.size() == 3 && a2[0].slicesText.empty() ? 1 : 0;
+                intact += a2.size() == 3 && a2[0].name == before[0].name && a2[0].edit.cropStart == before[0].edit.cropStart
+                          && a2[0].gridEdit.set && a2[1].warpMarkers.size() == 3 ? 1 : 0;
+            }
+            std::printf ("  (a) corrupt slc: patched one take in %d of 3 states; slices dropped in %d of 3; rest of the take intact in %d of 3\n", patchedAll, dropped, intact);
+            check (patchedAll == 3 && dropped == 3 && intact == 3, "takestate (a): a saved corrupt slc text loads as no slices, the take and its neighbours are untouched");
+        }
     }
 
     // (b) one WAV deleted before the load
@@ -37022,6 +41716,8 @@ static void testTakeState (const juce::File& tmp)
     P::testNoTakesWrite = false;
     P::testSkipExternalTakes = false;
     TakeEditorPanel::testOpenWipesWarp = false;
+    P::testNoSlicesWrite = false;
+    P::testSlicesLoadUnchecked = false;
     P::tempoMeasureEnabled = savedMeasure;
     root.deleteRecursively();
 }
@@ -37391,7 +42087,9 @@ void testS2Loopback()
     std::printf ("S2: isLoopbackServerUrl table and exposure warning\n");
     const char* yes[] = { "http://localhost:3011", "http://127.0.0.1:3011", "http://127.5.5.5", "http://[::1]:3011" };
     const char* no[] = { "http://192.0.2.10:3011", "http://127.example.com", "http://0.0.0.0:3011",
-                         "http://198.51.100.1", "http://localhost.evil.com" };
+                         "http://198.51.100.1", "http://localhost.evil.com",
+                         // empty and malformed: never loopback, must not crash
+                         "", "   ", "not a url", "http://", "127.0.0.1", "http://[::1" };
     int bad = 0;
     for (auto* u : yes)
     {
@@ -37405,8 +42103,8 @@ void testS2Loopback()
         std::printf ("    %-28s -> %d (want 0)\n", u, (int) r);
         bad += r ? 1 : 0;
     }
-    std::printf ("    loopback table mismatches: %d of 9\n", bad);
-    check (bad == 0, "isLoopbackServerUrl table: 4 loopback true, 5 non-loopback false");
+    std::printf ("    loopback table mismatches: %d of 15\n", bad);
+    check (bad == 0, "isLoopbackServerUrl table: 4 loopback true, 11 non-loopback/malformed false");
     const bool lanNoKey = HotStepLinkProcessor::shouldWarnExposure ("http://192.0.2.10:3011", false);
     const bool lanKey = HotStepLinkProcessor::shouldWarnExposure ("http://192.0.2.10:3011", true);
     const bool loopNoKey = HotStepLinkProcessor::shouldWarnExposure ("http://127.0.0.1:3011", false);
@@ -37415,6 +42113,12 @@ void testS2Loopback()
     check (lanNoKey, "LAN URL with no key warns");
     check (! lanKey, "adding a key clears the warning");
     check (! loopNoKey, "loopback URL with no key does not warn");
+    // Row 8c830ea3: a blank Server URL is not a configured remote endpoint, so no warning.
+    const bool blankNoKey = HotStepLinkProcessor::shouldWarnExposure ("", false);
+    const bool spacesNoKey = HotStepLinkProcessor::shouldWarnExposure ("   ", false);
+    std::printf ("    warn: blank no key=%d, spaces no key=%d (want 0 0)\n", (int) blankNoKey, (int) spacesNoKey);
+    check (! blankNoKey, "blank Server URL with no key does not warn");
+    check (! spacesNoKey, "whitespace-only Server URL with no key does not warn");
 }
 
 // Child mode "s2keylog": run with HSLINK_DEBUG_LOG=1 and TMP/TEMP pointed at a scratch
@@ -37426,7 +42130,7 @@ int runS2KeyLogChild (const juce::File& tmp)
     auto stub = juce::File (juce::SystemStats::getEnvironmentVariable ("HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
     if (! stub.existsAsFile())
     {
-        std::printf ("  [INFO] stub not found, s2keylog skipped\n");
+        ++stubSkips, std::printf ("  [SKIPPED] stub not found, s2keylog skipped\n");
         return 2;
     }
     juce::ChildProcess server;
@@ -37538,7 +42242,7 @@ void testS2WarnWhileOnline()
     auto stub = juce::File (juce::SystemStats::getEnvironmentVariable ("HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
     if (! stub.existsAsFile())
     {
-        std::printf ("  [INFO] stub not found, skipped\n");
+        ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped\n");
         return;
     }
     juce::ChildProcess server;
@@ -37605,7 +42309,7 @@ void testS2KeyNeverLeaks (const juce::File& tmp)
     std::printf ("%s", out.toRawUTF8());
     if (rc == 2)
     {
-        std::printf ("  [INFO] stub not found, skipped\n");
+        ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped\n");
         return;
     }
     check (rc == 0, "s2keylog child checks pass (URL, header, redirects, collection)");
@@ -38104,7 +42808,41 @@ static void testLiveWarp (const juce::File& tmp)
     std::printf ("  livewarp: %d checks, %d failed%c", checks, failures - failuresBefore, 10);
 }
 
-int main (int argc, char** argv)
+// Stall watchdog test (group `stallwatch`, also in the full run, about 2.5 s). The test program
+// starts itself as a child (`--stall-hang`) that prints one check line and then sleeps for 60 s;
+// the child's watchdog is set to 2 s. Teeth: HSLINK_TEETH=NO_STALL_WATCHDOG gives the child
+// HSLINK_STALL_SECS=0 (watchdog off), so it hangs until this test gives up at 15 s and kills it.
+static void testStallWatchdog()
+{
+    std::printf ("stall watchdog: a hung test ends the run with a STALL line and exit code %d%c", kStallExitCode, 10);
+    const bool teeth = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "NO_STALL_WATCHDOG";
+    const auto exe = juce::File::getSpecialLocation (juce::File::currentExecutableFile);
+    const auto prev = juce::SystemStats::getEnvironmentVariable ("HSLINK_STALL_SECS", {});
+    _putenv_s ("HSLINK_STALL_SECS", teeth ? "0" : "2");
+    juce::ChildProcess child;
+    const bool started = child.start (juce::StringArray { exe.getFullPathName(), "--stall-hang" });
+    _putenv_s ("HSLINK_STALL_SECS", prev.toRawUTF8());
+    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+    while (started && child.isRunning() && juce::Time::getMillisecondCounterHiRes() - t0 < 15000.0)
+        juce::Thread::sleep (20);
+    const bool exited = started && ! child.isRunning();
+    const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - t0;
+    if (! exited)
+        child.kill(); // always
+    const auto out = child.readAllProcessOutput();
+    const int code = (int) child.getExitCode();
+    std::printf ("  child started=%d, ended by itself=%d after %.0f ms, exit code %d (want %d), output: %s%c",
+                 started ? 1 : 0, exited ? 1 : 0, elapsedMs, code, kStallExitCode,
+                 out.replace ("\r", "").replace ("\n", " | ").substring (0, 400).toRawUTF8(), 10);
+    check (started, "stall watchdog: the child started");
+    check (exited && elapsedMs < 10000.0, "stall watchdog: the hung child ended by itself in under 10 s (limit 2 s)");
+    check (exited && elapsedMs >= 1900.0, "stall watchdog: it did not fire before the 2 s limit");
+    check (code == kStallExitCode, "stall watchdog: exit code 4");
+    check (out.contains ("STALL: group 'stall-hang'") && out.contains ("Last check line: 'stall child: last check before the hang'"),
+           "stall watchdog: the STALL line names the group and the last check line");
+}
+
+int hslinkMain (int argc, char** argv)
 {
     std::setvbuf (stdout, nullptr, _IONBF, 0); // a crash must not hide the last lines
     SetUnhandledExceptionFilter (hslinkCrashFilter);
@@ -38121,6 +42859,12 @@ int main (int argc, char** argv)
                                                .getChildFile ("key_store").getChildFile ("LINK.settings").getFullPathName().toRawUTF8());
         _putenv_s ("HSLINK_SETTINGS_FILE_AUTO", "1");
     }
+    // The other user paths the plugin reads from the environment (prompt history, Collection,
+    // lasting takes): any the caller left unset or relative gets a scratch path under the same
+    // per-process folder the settings file uses, removed with it at the end of the run.
+    hslinkRedirectUserPaths (juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                 .getChildFile ("hslink_tests_" + juce::String ((int) GetCurrentProcessId()))
+                                 .getChildFile ("user_paths"));
     // Offline switch (o131): nothing in this exe talks to a real HOT-Step server on
     // port 3001 unless a live mode is asked for by name. Set before any processor exists.
     DawWorker::testNoLiveServer = ! (argc > 1 && (juce::String (argv[1]) == "live" || juce::String (argv[1]) == "liveswitch" || juce::String (argv[1]) == "r4"));
@@ -38143,6 +42887,15 @@ int main (int argc, char** argv)
     {
         juce::ScopedJuceInitialiser_GUI scanInit;
         return runTempoScan (argc, argv);
+    }
+    // Hidden mode for testStallWatchdog: one check line, then a hang; the watchdog (limit from
+    // HSLINK_STALL_SECS) must end the process with exit code 4. Ends by itself after 60 s.
+    if (argc > 1 && juce::String (argv[1]) == "--stall-hang")
+    {
+        startStallWatchdog ("stall-hang", juce::SystemStats::getEnvironmentVariable ("HSLINK_STALL_SECS", "0").getIntValue());
+        check (true, "stall child: last check before the hang");
+        juce::Thread::sleep (60000);
+        return 0;
     }
     // Hidden mode for L4 of testSessionLockAndParts: hold the session lock of a folder,
     // say so with a flag file, and wait to be killed. Ends by itself after 30 s.
@@ -38167,6 +42920,16 @@ int main (int argc, char** argv)
     const bool liveSwitch = argc > 1 && juce::String (argv[1]) == "liveswitch";
     const juce::String liveStoredKey = liveSwitch ? HotStepLinkProcessor::loadStoredKey() : juce::String();
     r2ApplyGlobalTeeth();
+    {
+        // Stall watchdog for every test run (not the shot, dump and live modes, which wait on things
+        // without printing check lines). 300 s by default, HSLINK_STALL_SECS overrides, 0 = off.
+        const juce::String mode = argc > 1 ? juce::String (argv[1]) : juce::String();
+        const bool silentMode = mode == "editor-shot" || mode == "keynote" || mode == "audition-dump" || mode == "live"
+                                || mode == "liveswitch" || mode == "r4" || mode == "s2keylog";
+        if (! silentMode)
+            startStallWatchdog (mode.isEmpty() ? std::string ("full run") : std::string (mode.toRawUTF8()),
+                                juce::SystemStats::getEnvironmentVariable ("HSLINK_STALL_SECS", "300").getIntValue());
+    }
     auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory)
                    .getChildFile ("hslink_tests_" + juce::String ((int) GetCurrentProcessId())); // C: temp, removed at exit
     // D0 proof shots: HSLINK_SHOT_SCRATCH (absolute) moves the whole scratch state (settings,
@@ -38186,7 +42949,7 @@ int main (int argc, char** argv)
         _putenv_s ("HSLINK_SETTINGS_FILE", tmp.getChildFile ("key_store").getChildFile ("LINK.settings").getFullPathName().toRawUTF8()); // never the real user settings
         _putenv_s ("HSLINK_SETTINGS_FILE_AUTO", "1");
     }
-    std::printf ("settings file in use: %s%c", HotStepLinkProcessor::keyStoreFile().getFullPathName().toRawUTF8(), 10);
+    hslinkPrintAndGuardUserPaths(); // prints the four user paths; exit 3 when one is a real user path
     if (argc > 2 && juce::String (argv[1]) == "editor-shot")
     {
         // D0: the Collection never reads or writes the real Documents folder in a shot.
@@ -38208,11 +42971,42 @@ int main (int argc, char** argv)
         tmp.deleteRecursively();
         return rc;
     }
+    if (argc > 1 && juce::String (argv[1]) == "stallwatch")
+    {
+        testStallWatchdog();
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc > 1 && juce::String (argv[1]) == "s2")
     {
         testS2Loopback();
         testS2WarnWhileOnline();
         testS2KeyNeverLeaks (tmp);
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "rephase")
+    {
+        testRephase();
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "dbpad")
+    {
+        testDownbeatGate();
+        testDownbeatTag();
+        testDownbeatPadExport (tmp);
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "envreads")
+    {
+        // Row 6f9d12f2: HSLINK_SERVER_URL and HSLINK_SETTINGS_FILE reads (server url override test only).
+        testServerUrlOverride();
         tmp.deleteRecursively();
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
@@ -38276,6 +43070,8 @@ int main (int argc, char** argv)
     if (argc > 1 && juce::String (argv[1]) == "phase")
     {
         testPhase();
+        testQueuePercentEta();
+        testQueueRowEta();
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
     }
@@ -38299,9 +43095,18 @@ int main (int argc, char** argv)
         std::printf ("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
         return failures == 0 ? 0 : 1;
     }
+    if (argc > 1 && juce::String (argv[1]) == "keybrowse")
+    {
+        testTakeKeyBrowse (tmp);
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc > 1 && juce::String (argv[1]) == "labels")
     {
         testJobLabels();
+        testTakeListEmptyHint();
+        testTakeSortFilter();
         tmp.deleteRecursively();
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
@@ -38330,6 +43135,13 @@ int main (int argc, char** argv)
     if (argc > 1 && juce::String (argv[1]) == "settingslock")
     {
         testSettingsLock (tmp);
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "keydebounce")
+    {
+        testKeyDebounce (tmp);
         tmp.deleteRecursively();
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
@@ -38527,6 +43339,13 @@ int main (int argc, char** argv)
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
     }
+    if (argc > 1 && juce::String (argv[1]) == "colltags")
+    {
+        testCollectionTags (tmp);
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc > 1 && juce::String (argv[1]) == "deletedfolder")
     {
         testDeletedFolder (tmp);
@@ -38566,7 +43385,7 @@ int main (int argc, char** argv)
     {
         testTempoFallback (tmp);
         testTempoHostAndStretchToken (tmp);
-        // testRephase(); // off: rephase is off by design, see W2 in docs/KNOWN_ISSUES.md
+        testRephase();
         tmp.deleteRecursively();
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
@@ -38603,7 +43422,7 @@ int main (int argc, char** argv)
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
     }
-    if (argc > 1 && (juce::String (argv[1]) == "offline" || juce::String (argv[1]) == "editticket" || juce::String (argv[1]) == "takeeditor" || juce::String (argv[1]) == "takezoom" || juce::String (argv[1]) == "takemarkers" || juce::String (argv[1]) == "takeexport" || juce::String (argv[1]) == "midiexport" || juce::String (argv[1]) == "takeloop" || juce::String (argv[1]) == "exportse" || juce::String (argv[1]) == "readouts1" || juce::String (argv[1]) == "readouts2" || juce::String (argv[1]) == "takesnap" || juce::String (argv[1]) == "takegrid" || juce::String (argv[1]) == "takebody" || juce::String (argv[1]) == "takequant" || juce::String (argv[1]) == "takeundo" || juce::String (argv[1]) == "takefit" || juce::String (argv[1]) == "loopexport" || juce::String (argv[1]) == "editoraudition" || juce::String (argv[1]) == "levelrow" || juce::String (argv[1]) == "levelfit" || juce::String (argv[1]) == "reverse" || juce::String (argv[1]) == "morelikefit" || juce::String (argv[1]) == "focusselect" || juce::String (argv[1]) == "takestate" || juce::String (argv[1]) == "autogrid"))
+    if (argc > 1 && (juce::String (argv[1]) == "offline" || juce::String (argv[1]) == "editticket" || juce::String (argv[1]) == "takeeditor" || juce::String (argv[1]) == "takezoom" || juce::String (argv[1]) == "takemarkers" || juce::String (argv[1]) == "takeexport" || juce::String (argv[1]) == "midiexport" || juce::String (argv[1]) == "takeloop" || juce::String (argv[1]) == "exportse" || juce::String (argv[1]) == "readouts1" || juce::String (argv[1]) == "readouts2" || juce::String (argv[1]) == "takesnap" || juce::String (argv[1]) == "takegrid" || juce::String (argv[1]) == "takebody" || juce::String (argv[1]) == "takequant" || juce::String (argv[1]) == "takeundo" || juce::String (argv[1]) == "takefit" || juce::String (argv[1]) == "loopexport" || juce::String (argv[1]) == "editoraudition" || juce::String (argv[1]) == "levelrow" || juce::String (argv[1]) == "levelfit" || juce::String (argv[1]) == "reverse" || juce::String (argv[1]) == "morelikefit" || juce::String (argv[1]) == "focusselect" || juce::String (argv[1]) == "takestate" || juce::String (argv[1]) == "takeslices" || juce::String (argv[1]) == "sliceexport" || juce::String (argv[1]) == "sliceui" || juce::String (argv[1]) == "derivedcarry" || juce::String (argv[1]) == "autogrid" || juce::String (argv[1]) == "rollingtail" || juce::String (argv[1]) == "retrocapture"))
     {
         if (juce::String (argv[1]) == "offline")
             testOfflineSwitch();
@@ -38625,6 +43444,7 @@ int main (int argc, char** argv)
             testMidiTimeSig (tmp);
             testMidiTempoMap (tmp);
             testMidiDrag (tmp);
+            testMidiPreview (tmp);
         }
         else if (juce::String (argv[1]) == "takezoom")
             testTakeZoom (tmp);
@@ -38660,6 +43480,18 @@ int main (int argc, char** argv)
             testFocusSelect (tmp);
         else if (juce::String (argv[1]) == "takestate")
             testTakeState (tmp);
+        else if (juce::String (argv[1]) == "takeslices")
+            testTakeSlices (tmp);
+        else if (juce::String (argv[1]) == "sliceexport")
+            testSliceExport (tmp);
+        else if (juce::String (argv[1]) == "sliceui")
+            testSliceUi (tmp);
+        else if (juce::String (argv[1]) == "retrocapture")
+            testRetroCapture();
+        else if (juce::String (argv[1]) == "rollingtail")
+            testRollingTail();
+        else if (juce::String (argv[1]) == "derivedcarry")
+            testDerivedCarry (tmp);
         else if (juce::String (argv[1]) == "autogrid")
             testAutoGrid();
         else
@@ -38780,7 +43612,7 @@ int main (int argc, char** argv)
     if (argc > 1 && juce::String (argv[1]) != "r6" && juce::String (argv[1]) != "shutdown")
     {
         // Every other group or tool name has returned above: this one is not known (before o138 the whole suite ran).
-        std::fprintf (stderr, "HSLINK_Tests: unknown group or tool '%s' (or too few arguments for it). Valid: ab acemodel autogrid backend collection deletedfolder edit editoraudition levelrow editticket key keynote keyreveal labels liveness longreq loopexport nopoll offline peaks pill queue r6 refhint refhintview roles seed shutdown split stretch submitrace takedelete takeeditor takefit takebody takequant takeundo takeloop exportse readouts1 readouts2 takes focusselect takestate takesnap tempo tempofallback uid weightsmsg; offlinelocal; live, liveswitch; tools crop-file, loop-check, stretch-gen, stretch-file, tempo-scan, editor-shot. No argument runs everything.%c", argv[1], 10);
+        std::fprintf (stderr, "HSLINK_Tests: unknown group or tool '%s' (or too few arguments for it). Valid: ab acemodel autogrid backend collection deletedfolder edit editoraudition levelrow editticket key keynote keyreveal labels liveness longreq loopexport nopoll offline peaks pill queue r6 refhint refhintview roles seed shutdown split stretch submitrace takedelete takeeditor takefit takebody takequant takeundo takeloop exportse readouts1 readouts2 takes focusselect takestate takesnap tempo tempofallback uid weightsmsg takeslices; offlinelocal; live, liveswitch; tools crop-file, loop-check, stretch-gen, stretch-file, tempo-scan, editor-shot. No argument runs everything.%c", argv[1], 10);
         tmp.deleteRecursively();
         return 2;
     }
@@ -38814,6 +43646,9 @@ int main (int argc, char** argv)
         testSubmitRace (tmp);
         testBackendSwitch (tmp);
         testJobLabels();
+        testTakeListEmptyHint();
+        testTakeSortFilter();
+        testTakeKeyBrowse (tmp);
         testPillAndSeedText();
         testTakeSeedsDerived();
         testPillSelectedBackend();
@@ -38837,6 +43672,9 @@ int main (int argc, char** argv)
     testPreviewPeaks();
     testWarpMarkers();
     testIgnoredSettings();
+    testAvoidSettingsAndSend();
+    testBarsSetting();
+    testMatchHostLoop();
     testStableTakes (tmp);
     testKeyStorage (tmp);
     testS2Loopback();
@@ -38852,6 +43690,7 @@ int main (int argc, char** argv)
     testPresetsAb (tmp);
     testRoleCards();
     testCollection (tmp);
+    testCollectionTags (tmp);
     testDeletedFolder (tmp);
     testTakeDelete (tmp);
     testD2Rules (tmp);
@@ -38865,7 +43704,7 @@ int main (int argc, char** argv)
     testTempoFix();
     testDerivedTempo (tmp);
     testTempoFallback (tmp);
-    // testRephase(); // off: rephase is off by design, see W2 in docs/KNOWN_ISSUES.md
+    testRephase();
     testTempoHostAndStretchToken (tmp);
     testStretch (tmp);
     testEdit (tmp);
@@ -38886,6 +43725,7 @@ int main (int argc, char** argv)
     testTakeZoom (tmp);
     testTakeWarpDraw (tmp);
     testLoopExport (tmp);
+    testPaintGate();
     testTakeExport (tmp); // in the default run since 2026-11-16: it failed unseen as a subset only
     testEditorAudition (tmp);
     testLevelRow (tmp);
@@ -38902,6 +43742,8 @@ int main (int argc, char** argv)
     testMoreLikeFits();
     testFitCurveC();
     testDownbeatGate();
+    testDownbeatTag();
+    testDownbeatPadExport (tmp);
     testTakesClampBackend();
     testPeakGuard (tmp);
     testPeakNormalise (tmp);
@@ -38909,17 +43751,39 @@ int main (int argc, char** argv)
     testOfflineLocal (tmp);
     testFocusSelect (tmp);
     testTakeState (tmp);
+    testTakeSlices (tmp);
+    testSliceExport (tmp);
+    testSliceUi (tmp);
+    testRollingTail();
+    testRetroCapture();
+    testDerivedCarry (tmp);
     testAutoGrid();
     testRefHintSettings (tmp);
     testRefHintView (tmp);
     testSourceLabel (tmp);
     testKeySave (tmp);
+    testKeyDebounce (tmp);
     testKeyReveal (tmp);
     testWeightsMsg (tmp);
     testItDefaultOutDir();
     testEffectiveTakeCount();
     testIntegration (tmp); // skipped unless HSLINK_IT_URL is set
+    testStallWatchdog();
     tmp.deleteRecursively();
     std::printf ("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
     return failures == 0 ? 0 : 1;
+}
+
+// A run that skipped a stub-dependent group (stub file missing) did not test that group, so
+// it is not a pass: exit 77 (the runner counts it SKIPPED). A real failure still wins (exit 1).
+int main (int argc, char** argv)
+{
+    const int rc = hslinkMain (argc, argv);
+    if (rc == 0 && stubSkips > 0)
+    {
+        std::printf ("SKIPPED: %d stub-dependent group(s) did not run because the stub file was not found (set HSLINK_STUB or build with the default path); this run is not a pass, exit 77%c", stubSkips, 10);
+        std::fflush (stdout);
+        return 77;
+    }
+    return rc;
 }

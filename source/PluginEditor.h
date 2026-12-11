@@ -73,6 +73,7 @@ namespace SeedSpread
 class HslinkLook : public juce::LookAndFeel_V4
 {
 public:
+    static constexpr juce::uint32 kFieldArgb = 0xff0a0d16; // kField, shared with tests
     HslinkLook();
     void drawButtonBackground (juce::Graphics&, juce::Button&, const juce::Colour&, bool, bool) override;
     void drawButtonText (juce::Graphics&, juce::TextButton&, bool, bool) override;
@@ -84,6 +85,7 @@ public:
                            juce::Slider::SliderStyle, juce::Slider&) override;
     void drawRotarySlider (juce::Graphics&, int, int, int, int, float, float, float, juce::Slider&) override;
     juce::Font getLabelFont (juce::Label&) override;
+    void drawLabel (juce::Graphics&, juce::Label&) override;
     // A menu item with its own text colour (a marked Backend entry) keeps that colour
     // while the mouse is over it; every other item is drawn by the base class.
     void drawPopupMenuItem (juce::Graphics&, const juce::Rectangle<int>&, bool, bool, bool, bool, bool,
@@ -258,7 +260,28 @@ public:
     // Pure: grid columns for a width (>= 1).
     static int columnsFor (int width) { return juce::jmax (1, width / kMinCellW); }
     static constexpr int kMinCellW = 170, kCellH = 86;
+    static constexpr const char* kEmptyHint = "No takes yet. Press Generate, or Add as take... to load audio";
     int getNumCells() const { return cells.size(); }
+    // SPEC-3 keyboard browse: columns as laid out now, and scroll the key's cell into view.
+#if defined (HSLINK_TEST_HOOKS)
+    static inline bool testKeyMoveStub = false;
+#endif
+    int getColumns() const { return columnsFor (juce::jmax (1, viewport.getWidth() - viewport.getScrollBarThickness())); }
+    void scrollToKey (const juce::String& key);
+    // Pure: the index a move of (dx, dy) cells lands on from cur in a grid of n cells and
+    // cols columns, clamped to [0, n-1]; cur < 0 (nothing selected) lands on 0. -1 when n == 0.
+    static int keyMoveIndex (int cur, int n, int cols, int dx, int dy)
+    {
+        if (n <= 0)
+            return -1;
+        if (cur < 0 || cur >= n)
+            return 0;
+#if defined (HSLINK_TEST_HOOKS)
+        if (testKeyMoveStub)
+            return cur; // teeth: the keys never move
+#endif
+        return juce::jlimit (0, n - 1, cur + dx + dy * juce::jmax (1, cols));
+    }
 private:
     void layoutCells();
     juce::AudioFormatManager formats;
@@ -277,11 +300,12 @@ public:
     {
         int id = 0;
         juce::String caption, state;
+        juce::String eta; // SPEC-6: "25%  ETA 30 s", same text as the job line; empty when unknown
         int takes = 0, takeCount = 0;
         bool removable = false, finished = false;
         bool operator== (const Card& o) const
         {
-            return id == o.id && caption == o.caption && state == o.state && takes == o.takes
+            return id == o.id && caption == o.caption && state == o.state && eta == o.eta && takes == o.takes
                 && takeCount == o.takeCount && removable == o.removable && finished == o.finished;
         }
     };
@@ -291,6 +315,8 @@ public:
     std::function<void (int)> onRemove, onSelect;
     // Pure: card state label for a job (queued, running, done, failed, cancelled).
     static juce::String stateLabel (const DawJob& j);
+    // Pure: the row's percent/ETA, DawJob::etaText trimmed, so the row and job line agree.
+    static juce::String rowEta (const DawJob& j, juce::int64 nowMs);
     static constexpr int kRowH = 22;
     int getNumCards() const { return (int) cards.size(); }
     // Queued plus running jobs: the QUEUE header count. Finished cards stay listed but do not count.
@@ -329,11 +355,13 @@ public:
     bool dragCheckForTest() { return checkDragFile(); }
 #endif
     const CollectionItem item;
-    std::function<void (const CollectionItem&)> onSelect, onRemove;
+    std::function<void (const CollectionItem&)> onSelect, onRemove, onEditTags; // SPEC-8: onEditTags = right click on the row
     std::function<void (const CollectionItem&, bool)> onStar;
     static constexpr int kRowH = 38;
+    // Tooltip text: the caption, then the user tags when there are any, then the right-click hint.
+    static juce::String tooltipFor (const CollectionItem& it);
 private:
-    enum Zone { zoneBody, zoneStar, zoneRemove };
+    enum Zone { zoneBody, zoneStar, zoneRemove, zoneTags };
     Zone zoneAt (juce::Point<int> p) const;
     Zone pressed = zoneBody;
     bool selected = false, dragStarted = false;
@@ -361,7 +389,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     int getNumRows() const { return rows.size(); }
-    std::function<void (const CollectionItem&)> onSelect, onRemove;
+    std::function<void (const CollectionItem&)> onSelect, onRemove, onEditTags;
     std::function<void (const CollectionItem&, bool)> onStar;
 private:
     void rebuild();
@@ -422,10 +450,11 @@ public:
     struct HeaderStyle { juce::Colour text; bool dot = false; };
     static HeaderStyle headerStyleFor (CaptureState s);
     // Pure: the small header label. No source and not recording = empty (nothing is drawn).
-    static juce::String headerLabelFor (bool recording, bool hasSource);
+    // A source from a picked or dropped file reads LOADED, a finished capture CAPTURED (row 08809973).
+    static juce::String headerLabelFor (bool recording, bool hasSource, bool fromFile = false);
     ~SourceWaveView() override;
     // Message thread. Starts a peak build when file or length changed; empty file clears.
-    void setSource (const juce::File& file, double lengthS, double bpm);
+    void setSource (const juce::File& file, double lengthS, double bpm, bool fromFile = false);
     // Message thread (VBlank tick): picks up a finished build. True when it repainted.
     bool poll();
     void setRecording (bool r) { if (r != recording) { recording = r; repaint(); } }
@@ -470,12 +499,30 @@ private:
     std::shared_ptr<TakePeaks::Data> peaks;
     juce::File file;
     double lengthS = 0.0, bpm = 0.0;
+    bool fromFile = false; // the source is a loaded file, not a capture
     bool recording = false;
     juce::ThreadPool pool { 1 }; // declared last, stopped first
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SourceWaveView)
 };
 
+// SPEC-9 preview: a small note model of the files a MidiBuildResult wrote, read back from those
+// files (juce::MidiFile). It runs no analysis: whatever export writes is exactly what is shown.
+struct MidiPreviewNote { double startQn = 0.0, lengthQn = 0.0; int pitch = 0; };
+struct MidiPreviewPart
+{
+    juce::String label;                      // "hits", "melody", "chords", "tempo", "multitrack"
+    std::vector<MidiPreviewNote> notes;      // capped at MidiPreview::maxNotesPerPart (the first ones)
+    int totalNotes = 0;                      // every note in the file, also those over the cap
+    double lengthQn = 0.0;                   // end of the last note, in quarter notes
+};
+struct MidiPreview
+{
+    static constexpr int maxNotesPerPart = 2000;
+    std::vector<MidiPreviewPart> parts;      // one per file in MidiBuildResult::files() order; a missing file gives an empty part
+    double lengthQn = 0.0;                   // longest part
+    int totalNotes() const { int n = 0; for (const auto& p : parts) n += p.totalNotes; return n; }
+};
 // Settings popover (Mockup A): holds the former SETUP form. The controls are
 // reparented here once; they keep their values and attachments across open/close.
 // Export MIDI picker: a small hardware card anchored above the split Export MIDI button.
@@ -488,7 +535,18 @@ public:
     MidiExportPopover();
     void paint (juce::Graphics&) override;
     void resized() override;
-    static constexpr int kW = 228, kH = 10 + 24 + 8 + 3 * 24 + 2 * 6 + 10;
+    // SPEC-9: the small note view under the toggles. It only draws the model it is given (read back
+    // from the files of one MidiBuildResult); status is shown while there are no notes to draw.
+    void setPreview (MidiPreview p, const juce::String& status);
+    const MidiPreview& getPreview() const { return preview; }
+    const juce::String& getPreviewStatus() const { return previewStatus; }
+    std::function<void()> onSettingsChanged;  // a toggle was clicked (the editor rebuilds the preview)
+    static constexpr int kViewH = 62;
+    static constexpr int kW = 228, kH = 10 + 24 + 8 + 3 * (24 + 6) + kViewH + 10;
+private:
+    MidiPreview preview;
+    juce::String previewStatus { "Select a take to preview" };
+    juce::Rectangle<int> viewArea;
 };
 
 class SettingsPopover : public juce::Component
@@ -545,6 +603,8 @@ struct MidiBuildResult
 // <name>_melody.mid when the take is tonal, see MidiExport::isTonal) into destDir.
 // Blocking file I/O: call from a background thread. Editor-free, so tests can call it.
 MidiBuildResult buildMidiFiles (const MidiBuildInputs& in, const juce::File& destDir);
+// mutant: 0 real; 1 returns empty parts (teeth for the preview test).
+MidiPreview buildMidiPreview (const MidiBuildResult& built, int mutant = 0);
 // buildMidiFiles, returning the full paths of the files that exist afterwards ({} on failure).
 juce::StringArray buildMidiFilesForDrag (const MidiBuildInputs& in, const juce::File& destDir);
 // A fresh unique folder under the system temp dir for drag-out MIDI files (created).
@@ -585,6 +645,10 @@ public:
     // (key listener) so they work whatever component holds focus, unless a TextEditor has it.
     using juce::AudioProcessorEditor::keyPressed;
     bool keyPressed (const juce::KeyPress&, juce::Component*) override;
+    // SPEC-3: arrows move the selection, Space starts/stops the preview, S toggles the star,
+    // while the take list has focus (never while a text field has it). true = handled.
+    bool takeListKey (const juce::KeyPress& k);
+    juce::String kbTakeKey; // the take the keys act on (kept while its preview is off)
     void parentHierarchyChanged() override;
     void visibilityChanged() override; // masks the DAW key again when the editor is hidden
 #if defined (HSLINK_TEST_HOOKS)
@@ -607,6 +671,7 @@ public:
     // in the standalone and while host sync is not active; else the host tempo, 0 while
     // the host gives none (never the stored last value or 120). Pure.
     static double fitHostBpm (bool isStandalone, const HostSyncState& s, double manualBpm);
+    static double tagHostBpm (bool isStandalone, const HostSyncState& s, double manualBpm);
 
     // Drop a WAV: the repaint / lego source, or a take on the TAKES plate (all formats).
     bool isInterestedInFileDrag (const juce::StringArray& files) override;
@@ -636,9 +701,14 @@ public:
         return c != nullptr ? c->thumbFile : juce::File();
     }
     void selectTakeForTest (const juce::String& key) { selectTake (key); }
+    // SPEC-3: the window-less test binary cannot give focus, so the test names the focused component.
+    static inline juce::Component* testFocusOverride = nullptr;
+    juce::Component& takeListForTest() { return takeList; }
+    int takeListColumnsForTest() const { return takeList.getColumns(); }
     void setSettingsOpenForTest (bool open) { setSettingsOpen (open); }
     bool settingsOpenForTest() const { return settingsPopover.isVisible(); }
 #endif
+    static constexpr int kKeySaveDebounceMs = 400;  // used by all targets (save debounce)
 #if defined (HSLINK_TEST_HOOKS)
     juce::ComboBox& backendBoxForTest() { return backendBox; }
     unsigned roleDimmedForTest() const { return roleCards.getDimmed(); }
@@ -650,6 +720,8 @@ public:
     static inline bool testSelectInHandOver = false;
     juce::TextEditor& keyEditorForTest() { return keyEditor; }
     const juce::Label& keySaveNoteForTest() const { return keySaveNote; }
+    void flushKeySaveForTest() { flushKeySave(); }
+    bool keySaveTimerRunningForTest() const { return keySaveTimer.isTimerRunning(); }
     const juce::Label& keyCaptionForTest() const { return keyCaption; }
     juce::TextButton& keyRevealButtonForTest() { return keyRevealButton; }
     bool keyRevealedForTest() const { return keyRevealed; }
@@ -687,6 +759,20 @@ public:
     void refreshSourceForTest() { refreshSource(); }
     juce::Rectangle<int> sourcePanelForTest() const { return sourcePanel; }
     juce::String sourceTextForTest() const { return lastSourceText; }
+    juce::String captureNowTextForTest() { refreshCaptureNow(); return captureNowButton.getButtonText(); }
+    // Retroactive capture row. Teeth (tests only, default 0): 1 = the layout does not reserve the row,
+    // 2 = GRAB always enabled, 3 = LISTEN is not forwarded to the processor, 4 = GRAB click does nothing.
+    static std::atomic<int> testGrabMutant;
+    juce::Rectangle<int> listenBoundsForTest() const { return listenButton.getBounds(); }
+    juce::Rectangle<int> grabBoundsForTest() const { return grabButton.getBounds(); }
+    juce::Rectangle<int> captureNowBoundsForTest() const { return captureNowButton.getBounds(); }
+    bool grabVisibleForTest() const { return grabButton.isVisible() && listenButton.isVisible(); }
+    bool grabEnabledForTest() { refreshGrab(); return grabButton.isEnabled(); }
+    bool listenToggleForTest() const { return listenButton.getToggleState(); }
+    juce::String grabTooltipForTest() { return grabButton.getTooltip(); }
+    juce::String grabMessageForTest() const { return jobLabel.getText(); }
+    void clickListenForTest (bool on) { listenButton.setToggleState (on, juce::dontSendNotification); if (listenButton.onClick) listenButton.onClick(); }
+    void clickGrabForTest() { if (grabButton.onClick) grabButton.onClick(); }
     juce::Rectangle<int> settingsPopoverBoundsForTest() const { return settingsPopover.getBounds(); }
     juce::String reanalyzeTooltipForTest() { return reanalyzeButton.getTooltip(); }
     juce::Rectangle<int> modeBoxBoundsForTest() const { return modeBox.getBounds(); }
@@ -711,6 +797,9 @@ public:
     // Teeth (HSLINK_TEETH=NO_WARP_EXPORT): Export and drag ignore the editor's warp.
 #if defined (HSLINK_TEST_HOOKS)
     bool noWarpExportForTest = false;
+    bool noDownbeatPadForTest = false; // teeth: drag hands out the unpadded file
+    bool noDownbeatWarpMapForTest = false; // teeth: a warped drag pads for the unstretched downbeat
+    bool noFitBarsDragForTest = false; // teeth: a warped drag ignores the Fit to bars tempo typed in the open editor
 #endif
     // Test mutants: skip the cache cap / the tempo tag on a newly written warped file.
 #if defined (HSLINK_TEST_HOOKS)
@@ -814,6 +903,7 @@ public:
 #if defined (HSLINK_TEST_HOOKS)
     bool midiSyncForTest = false;
     int midiMutantForTest = 0;
+    int midiPreviewMutantForTest = 0;    // SPEC-9 teeth: 1 = the preview is built empty
     void exportMidiForTest() { exportMidi(); }
     juce::File lastMidiTempoForTest() const { return lastMidiTempo; }
     juce::File lastMidiHitsForTest() const { return lastMidiHits; }
@@ -862,9 +952,29 @@ private:
     juce::Rectangle<int> headerArea, statusArea, collectionArea, setupPlate, genPlate, queuePlate, jobCard, previewCard, sourceSlot;
     void paintSection (juce::Graphics&, juce::Rectangle<int> plate, const juce::String& title, int count) const;
     void refreshSyncReadout();
+    void refreshMatchLoopButton(); // audit gap 5: enable + tooltip from the host loop
     void applyTakesLimit (bool announce);
     void applyBackendRefLock();       // reference audio (repaint, lego, strength) is ACE-Step only
     void applyIgnoredSettings();      // card 65840a44: grey controls the backend ignores
+    static juce::String capsSignature (const DawStatus& st);
+    juce::String capsSigApplied;
+    juce::uint32 ignFromCaps = 0;     // bits whose grey-out state came from the status capabilities
+public:
+    // Round 1: true = this control's state came from the engine capabilities, false = hand-table fallback.
+    bool ignoredStateFromCapabilities (juce::uint32 bit) const { return (ignFromCaps & bit) != 0; }
+    bool negativeEnabledForTest() const { return negativeEditor.isEnabled(); }
+    juce::String negativeTooltipForTest() { return negativeEditor.getTooltip(); }
+    bool barsEnabledForTest() const { return barsSlider.isEnabled(); }
+    bool barsHasStepperPropForTest() { return (bool) barsSlider.getProperties().getWithDefault ("hslinkStepper", false); }
+    bool negativeHasHatchPropForTest() { return (bool) negativeEditor.getProperties().getWithDefault ("hslinkHatch", false); }
+    juce::String barsTooltipForTest() { return barsSlider.getTooltip(); }
+    juce::Rectangle<int> barsBoundsForTest() const { return barsSlider.getBounds(); }
+    bool matchLoopEnabledForTest() const { return matchLoopButton.isEnabled(); }
+    juce::String matchLoopTooltipForTest() { return matchLoopButton.getTooltip(); }
+    juce::Rectangle<int> matchLoopBoundsForTest() const { return matchLoopButton.getBounds(); }
+    void clickMatchLoopForTest() { refreshMatchLoopButton(); if (matchLoopButton.isEnabled()) matchLoopButton.onClick(); }
+    juce::Rectangle<int> durationBoundsForTest() const { return durationSlider.getBounds(); }
+private:
     juce::StringArray durationNotedKeys; // takes already checked for a Duration mismatch
     void parameterChanged (const juce::String& id, float) override; // backend -> Takes clamp, any thread
     juce::String takesNote; juce::uint32 takesNoteUntilMs = 0; // status line note after a Takes clamp
@@ -901,6 +1011,10 @@ private:
     int lastJobCardShown = -1;
     void selectTake (const juce::String& key);
     juce::File dragFileFor (const juce::String& key);
+    // warp: the markers src was rendered with (empty = src is the take as is). The downbeat
+    // is carried through them and the pad is worked out at bpm, the tempo src plays at.
+    juce::File downbeatAlignedFileFor (const juce::File& src, double downbeatSec, double bpm,
+                                       const std::vector<WarpMarkers::Marker>& warp = {});
     juce::File exportSource(); // the file Export reads, decided on the button press
     // src, or when the take editor holds a warp in effect for temp, a rendered copy of
     // src with that warp (cached by take and marker list); {} when the render fails.
@@ -911,7 +1025,7 @@ private:
     void exportMidi();
     juce::StringArray midiFilesForSelection() const;
     bool midiInputsForSelection (MidiBuildInputs& out); // false = nothing selected
-    bool buildMidiForDrag();                            // chip request: background build to temp
+    bool buildMidiForDrag();                            // chip request: background build to temp (startMidiTempBuild)
 
     // Source clip (plugin: Capture arm; standalone: Drop WAV + region fields)
     juce::TextButton captureButton { "Capture" }, dropButton { "Drop WAV..." };
@@ -930,6 +1044,12 @@ private:
     // take); otherwise a disabled state readout (armed / captured N bars).
     juce::TextButton captureNowButton { "CAPTURE" };
     void refreshCaptureNow();
+    // Retroactive capture: LISTEN keeps the last 32 s in memory while the host plays (plugin only,
+    // off at every start), GRAB 4 BARS writes the last 4 bars as the source.
+    juce::TextButton listenButton { "LISTEN" }, grabButton { "GRAB 4 BARS" };
+    void refreshGrab();
+    void doGrab();
+    bool showGrabRow = false; // set by resized(): the row is placed (plugin, and the plate is tall enough)
     // HOST SYNC grid (Mockup A): TEMPO / METER / BARS, "--" when unknown.
     juce::Rectangle<int> syncPanel;
     juce::String syncTempoText { "--" }, syncMeterText { "--" }, syncBarsText { "--" };
@@ -965,6 +1085,15 @@ private:
     std::unique_ptr<juce::FileChooser> exportChooser;
     MidiDragChip midiDrag;
     bool midiBusy = false;
+    // SPEC-9: the picker's note view. The preview is rebuilt (one temp build, the drag build) when the
+    // picker opens, a toggle changes or the selection changes; lastMidiSig says what it was built for.
+    void refreshMidiPreview();
+    bool startMidiTempBuild (bool forDrag);             // forDrag: chip request; else the picker preview
+    void setMidiPreviewResult (const MidiPreview& pv, const MidiBuildResult& r, const juce::String& sig);
+    void midiBuildEnded();                              // message thread: runs a queued preview refresh
+    juce::String lastMidiSig;
+    juce::File lastPreviewSel;
+    bool midiPreviewDirty = false;
     // Where the last export went: full folder path plus a reveal button (hidden until an export).
     juce::Label exportPathLabel;
     juce::TextButton showExportButton { "Show in folder" };
@@ -1020,6 +1149,25 @@ private:
     };
     JobLabel jobLabel;
     juce::TextEditor captionEditor;
+    // SPEC-4 prompt history: "History" opens recent captions and tag actions; tag chips
+    // sit in the caption label row and append their text to the caption.
+    juce::TextButton promptHistoryButton { "History" };
+    juce::OwnedArray<juce::TextButton> tagChips;
+    juce::Rectangle<int> tagChipArea;
+    void rebuildTagChips();
+    void layoutTagChips();
+    void showPromptHistoryMenu();
+public:
+    int tagChipCountForTest() const { return tagChips.size(); }
+    int visibleTagChipCountForTest() const { int n = 0; for (auto* c : tagChips) n += c->isVisible() ? 1 : 0; return n; }
+    void clickTagChipForTest (int i) { if (auto* c = tagChips[i]) c->onClick(); }
+    void recordCaptionForTest() { proc.recordPromptCaption (captionEditor.getText()); }
+    void setCaptionTextForTest (const juce::String& t) { captionEditor.setText (t, true); }
+    juce::String captionTextForTest() const { return captionEditor.getText(); }
+    juce::Rectangle<int> promptHistoryButtonBoundsForTest() const { return promptHistoryButton.getBounds(); }
+private:
+    juce::Label negativeCaption;
+    juce::TextEditor negativeEditor; // "avoid this" (negative prompt), greyed where the backend drops it
     juce::Label lyricsCaption;
     juce::TextEditor lyricsEditor;
     juce::ToggleButton instrumentalButton { "Instrumental" };
@@ -1049,6 +1197,10 @@ private:
     juce::String moreLikeLabel; // selected take's label, kept so resized() can re-fit the button text
     // "CLEAR UNSTARRED" beside it: every unstarred take to Deleted as one batch, one Undo.
     juce::TextButton clearUnstarredButton { "CLEAR UNSTARRED" };
+    // SPEC-2: sort (newest / starred first / tempo) and starred-only filter above the TAKES list
+    // (TakeGrid::arrange). View state only: not saved, not sent.
+    juce::ComboBox takeSortBox;
+    juce::ToggleButton takeStarredOnly { "Starred only" };
     bool openTakeEditor();
     void closeTakeEditor (bool restore);
 
@@ -1058,6 +1210,15 @@ private:
     juce::TextEditor strengthEditor;  // cover_strength 0..1, no steppers
     juce::Label refLockNote;          // shown when the backend is not ACE-Step (text per refLockNoteText)
     juce::Label keySaveNote;          // "DAW key" caption row: the last key save was tried and refused
+    // Key field debounce: typing saves the key once, kKeySaveDebounceMs after the last
+    // keystroke, on focus loss or when the editor closes (never once per keystroke).
+    struct KeySaveTimer : juce::Timer
+    {
+        std::function<void()> fire;
+        void timerCallback() override { stopTimer(); if (fire) fire(); }
+    };
+    KeySaveTimer keySaveTimer;
+    void flushKeySave();
     void noteKeySave (bool saveTried, bool stored); // shows on a refused save, clears on a save that went through
     static constexpr int kKeyNoteGap = 6; // least clear px between the caption text and the note text
     bool refHintSeen = false;         // LINK.settings "refHintSeen"; written by a click on the hint or the first capture
@@ -1103,6 +1264,19 @@ private:
     void commitServerUrl();
     void updateExposureWarning();
     juce::ComboBox backendBox;
+    juce::Label barsCaption;
+    // Bars stepper "- [value] +": the JUCE IncDec layout puts both buttons right of the box,
+    // so resized() re-places them around it (rule d). Glyphs never dim (rule b).
+    struct StepperSlider : juce::Slider
+    {
+        static constexpr int kBtnW = 24, kBoxW = 54, kH = 24, kW = kBtnW + kBoxW + kBtnW;
+        StepperSlider();
+        void resized() override;
+        void lookAndFeelChanged() override;
+    };
+    StepperSlider barsSlider; // bar count, 0 = off; not a parameter (text state like Avoid)
+    juce::TextButton matchLoopButton { "Loop" }; // sets Bars from the host loop length
+    static constexpr int kMatchLoopW = 40, kMatchLoopGap = 6;
     juce::Slider durationSlider, takesSlider, variationKnob, guidanceKnob, stepsKnob;
     int generateCount = 0; // generates sent from this editor: n of SeedSpread::spread
     juce::Slider manualBpm; // standalone only, app-owned
@@ -1141,6 +1315,14 @@ private:
     juce::uint32 lastCollectionGen = 0;
     void refreshCollectionPanel();
     void confirmRemoveFromCollection (const CollectionItem& item);
+    void editCollectionTags (const CollectionItem& item); // SPEC-8: async text box, then proc.setCollectionTags
+    void applyCollectionTags (const CollectionItem& item, const juce::String& text);
+#if defined (HSLINK_TEST_HOOKS)
+public:
+    // Test hook: what the OK button of the tag box does.
+    void applyCollectionTagsForTest (const CollectionItem& item, const juce::String& text) { applyCollectionTags (item, text); }
+private:
+#endif
 
     // Planned features (mock-up B), painted greyed, no behaviour yet.
     juce::Rectangle<int> soonPresets;

@@ -1,6 +1,6 @@
 # HOT-STEP LINK user manual
 
-Version 0.5.24 beta. This manual covers the plugin (VST3 and CLAP, which behave the same) and the Standalone application together; differences between the two are called out in each section.
+Version 0.5.25 beta. This manual covers the plugin (VST3 and CLAP, which behave the same) and the Standalone application together; differences between the two are called out in each section.
 
 ---
 
@@ -8,9 +8,11 @@ Version 0.5.24 beta. This manual covers the plugin (VST3 and CLAP, which behave 
 
 HOT-STEP LINK sends generation requests to a local HOT-Step server and plays back the results inside your DAW session. It does not generate audio itself: everything computational happens in HOT-Step. The plugin's job is to capture source audio, describe what you want, trigger generation, and let you audition and export the takes that come back.
 
-![Main window](images/LINK_main.png)
+![Main window](images/LINK_0.5.24_generate_settings.png)
 
-The main window of the Standalone (v0.5.20) with no HOT-Step server running: the offline banner covers the Generate controls only; the take list, take editor, audition and export work without a server.
+The main window of the Standalone (v0.5.24) with no HOT-Step server running (the pill reads Offline) and the SETTINGS panel open. From left to right: the SOURCE, HOST SYNC, UNDERSTAND and INPUT cards; the GENERATE plate with its five backend cards; the PREVIEW and audition row; the TAKES and QUEUE column; and the COLLECTION chip bar along the bottom. The take list, take editor, audition and export work without a server. The Server URL in this picture is a test value; the default is `http://127.0.0.1:3001`.
+
+Some features in this manual are marked "next build". They are in the source after 0.5.24 and are not in the 0.5.24 binaries; see [CHANGELOG.md](../CHANGELOG.md) and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ---
 
@@ -36,11 +38,11 @@ The pill colour and label also track the current job state: grey `offline`, whit
 
 Click SETTINGS in the header to open the settings panel. It holds the Server URL, DAW key, Mode, strength, Backend and ACE model fields.
 
-![Settings panel open](images/LINK_settings.png)
+![Settings panel open](images/LINK_0.5.24_generate_settings.png)
 
 The Server URL field sets the HOT-Step address. The default is `http://127.0.0.1:3001`. Change it if HOT-Step is on a different machine or port.
 
-The Key field holds the `X-DAW-Key` value. If your HOT-Step instance has `HOTSTEP_DAW_KEY` set in `config.yaml`, enter the same value here. The key is saved to your user application data folder (`HOT-Step/LINK.settings`), not to the project file. This means the key does not move with a session you share.
+The DAW key field holds the `X-DAW-Key` value. If your HOT-Step instance has `HOTSTEP_DAW_KEY` set in its environment settings (its `.env` file, not `config.yaml`), enter the same value here. On HOT-Step 1.5.2 and later a key, once set, is needed from every caller, the same computer included; with no key the server answers only callers on the same computer. The key is saved to your user application data folder (`HOT-Step/LINK.settings`), not to the project file. This means the key does not move with a session you share.
 
 Both fields are in plugin state and are saved and restored with your DAW project normally.
 
@@ -50,7 +52,7 @@ Both fields are in plugin state and are saved and restored with your DAW project
 
 ## Modes
 
-Three modes are available for MVP:
+Three modes are available:
 
 **text2music** generates a new clip from the caption alone. No source audio is needed. Available with any backend including turbo models.
 
@@ -66,11 +68,31 @@ When no base model is available, `repaint` and `lego` are greyed out and cannot 
 
 For `repaint` and `lego` the plugin needs source audio.
 
-**In the plugin (VST3):** click Capture to arm recording. When the host plays, the plugin records the stereo output of the track it is inserted on. Recording stops at the loop end or when transport stops. A 32-second ring buffer handles faster-than-realtime bounces. After recording stops, the source is resampled offline to 48 kHz float WAV using a Lagrange interpolator. The source label updates when the file is ready.
+**In the plugin (VST3, CLAP):** click ARM (the red dot button under the SOURCE waveform) to arm recording. When the host plays, the plugin records the stereo output of the track it is inserted on. Recording stops at the loop end or when transport stops. A 32-second ring buffer handles faster-than-realtime bounces. After recording stops, the source is resampled offline to 48 kHz float WAV using a Lagrange interpolator. The SOURCE card draws the waveform, and a line under the buttons reads `Source: ready: <seconds> s` when the file is ready. Until a clip exists the waveform shows a first-run hint for the reference flow; click it to hide it for good.
 
-Click Capture again while armed to cancel before recording starts.
+Click ARM again while armed to cancel before recording starts.
 
 **In the Standalone:** there is no track to record from. Either drag a WAV file onto the window or click Drop WAV... to open a file chooser. The file is used as-is; no resampling is applied until a generate request goes out.
+
+**Header and button label.** The SOURCE header reads CAPTURED for a clip recorded from the host. In the next build it reads LOADED for a clip that came from a file (a dropped or picked WAV); in 0.5.24 it reads CAPTURED for both. With no clip the header is empty.
+
+The third button in the row (to the right of Add as take...) is a status button. It reads CAPTURE while idle and WAITING... once ARM is pressed and the host has not started yet. While recording it reads STOP + KEEP: press it to end the capture now and keep what was recorded. When a clip exists it reads CAPTURED (or LOADED in the next build), with the length in bars when the tempo is known (for example `CAPTURED 4 BARS`). It is only clickable while recording.
+
+**Add as take...** lists a WAV of your own as a take, with no server needed: you can edit, audition, export and drag it out like any generated take. A file whose true peak is over -1.05 dBTP is listed as a guarded copy in the session folder at -1.05 dBTP; your own file is never written.
+
+---
+
+## The left column: HOST SYNC, UNDERSTAND and INPUT
+
+Under the SOURCE card, three read-outs and one button.
+
+**HOST SYNC.** TEMPO, METER and BARS as the host reports them (`120.00`, `4/4`, and the bar count). They read `--` while the host gives no position, and always in the Standalone, which has no host. The status bar at the bottom of the window repeats it (`Host sync: 120.00 BPM  4/4  ppq 0.00  STOP`, or `waiting for host`).
+
+**UNDERSTAND.** KEY, TEMPO EST. and TAGS for the current source clip, filled by HOT-Step's understand job. They read `--` and `none yet` until it has run. The job needs a server.
+
+**INPUT.** SOURCE names where audio comes from (`track input (pre-FX)` in a plugin, `dropped WAV` in the Standalone), and LEVEL is a small meter of the input level.
+
+**RE-ANALYZE CAPTURE.** Runs the understand job again on the current source (a capture or a dropped WAV). It fills KEY, TEMPO EST. and tags only; it changes nothing else.
 
 ---
 
@@ -103,31 +125,41 @@ Times are from a controlled bench on that specific GPU. Cold-start (model reload
 
 **YuE2 note:** YuE2 ignores `duration_s` and generates roughly 51 to 68 seconds of audio regardless of the requested length. The facade trims the result to the requested duration with a 10 ms fade-out. Expect generation to take 1 to 2 minutes even for short clips. If you request 10 seconds, the full ~65 second render still happens before trimming.
 
+**MiniMax-M3 note:** MiniMax-M3 makes a full song and ignores the requested duration (15 s asked, 20.1 s returned in a field test; 19.2 s and 22.3 s have also been seen). Its first job after a switch is slow because the model loads inside the job (about 5.5 minutes in the 2026-11-13 live run). Use a different backend if you need an exact length.
+
+**HeartMuLa note:** HeartMuLa sings the lyrics you give it and makes one take per request. When HeartMuLa is picked, the Takes slider is limited to 1; if Takes was higher it is set to 1 and a note reads `HeartMuLa makes one take per request; Takes set to 1` for a few seconds. A job is also clamped to 1 take when it is sent. If the HeartMuLa model weights are not installed on the server, the job fails; the next build shows "HeartMuLa is not installed on the server (model weights missing)" followed by the server's own text.
+
+**Settings a backend ignores.** When the selected backend does not use a control, the control is greyed and its tooltip says so (for example `MiniMax-M3 ignores Duration`). Today that is Duration for MiniMax-M3 (and Bars with it, since Bars sets the length), and, in the next build, the Avoid box for SA3 and YuE2. A server that reports its capabilities can grey other controls (BPM, Key, Time sig, Seed). When a take's length is more than 10 % and 2 s away from the one asked for, a note under the Takes list reads `MiniMax-M3 returned 20.1 s for 15 s asked` (the backend name and numbers vary) for a few seconds.
+
 **VRAM note (SA3 + YuE2 together):** if keep-models-loaded is on in HOT-Step and you switch from SA3 to YuE2 (or vice versa), both models may try to stay resident simultaneously. On a 16 GB GPU this can cause an out-of-memory error for YuE2 batch jobs. If you see a VRAM error, unload models between backends in HOT-Step's settings or turn keep-models-loaded off.
 
 ---
 
 ## Role cards
 
-Three cards at the top of the Generate plate are shortcuts for the Backend, Takes and ACE model settings. Clicking a card changes those settings exactly as if you had set them by hand, and nothing else:
+Five cards at the top of the Generate plate are shortcuts for the Backend, Takes and ACE model settings. Clicking a card changes those settings exactly as if you had set them by hand, and nothing else:
 
 | Card | Sets | Leaves alone |
 |---|---|---|
 | SA3, quick sketch | Backend = SA3, Takes = 1 | everything else |
-| YuE2, batch-4 take garden | Backend = YuE2, Takes = 4 | everything else |
+| YuE2, 4-take garden | Backend = YuE2, Takes = 4 | everything else |
 | ACE base, lego / repaint | Backend = ACE, ACE model = Base | Takes, Mode and everything else |
+| MiniMax-M3, full song | Backend = MiniMax-M3 | everything else |
+| HeartMuLa, sung lyrics | Backend = HeartMuLa | everything else, including Takes (see the clamp below) |
 
-The ACE card does not change the Mode; its subtitle only names the modes that need ACE. It sets ACE model to Base even when Base is greyed out in the ACE model selector (the server reports no base model); the card does not check the server.
+The ACE card does not change the Mode; its subtitle only names the modes that need ACE. It sets ACE model to Base even when Base is greyed out in the ACE model selector (the server reports no base model); the card does not check the server. A card, or a Backend entry, for a backend the connected server does not list is dimmed, and the Backend box's tooltip names the missing ones.
 
-The highlighted card follows the Backend setting and is not stored on its own: SA3, YuE2 or ACE lights the matching card, Auto lights none. Changing the Backend selector, loading a preset, switching A / B or reopening a project updates the highlight. The Backend selector stays in the Setup plate; the cards sit on top of it.
+The highlighted card follows the Backend setting and is not stored on its own: SA3, YuE2, ACE, MiniMax-M3 or HeartMuLa lights the matching card, Auto lights none. Changing the Backend selector, loading a preset, switching A / B or reopening a project updates the highlight. The Backend selector stays in the Setup plate; the cards sit on top of it.
 
 ## ACE model
 
-Picks which ACE-Step DiT the server uses. Auto sends nothing (the server keeps its loaded model), Turbo sends `model: "turbo"`, Base sends `model: "base"`. The field is sent only when Backend is ACE; SA3 and YuE2 never get it. Lego mode always sends Base (the server rejects turbo with lego), so Turbo is greyed out with a tooltip while lego is selected. Base is greyed out when the server reports no base model. The job status line shows the DiT the server actually used (`DiT <name>`) when the server reports it.
+Picks which ACE-Step DiT the server uses. Auto sends nothing (the server keeps its loaded model), Turbo sends `model: "turbo"`, Base sends `model: "base"`. The field is sent only when Backend is ACE; SA3, YuE2, MiniMax-M3 and HeartMuLa never get it. Lego mode always sends Base (the server rejects turbo with lego), so Turbo is greyed out with a tooltip while lego is selected. Base is greyed out when the server reports no base model. The job status line shows the DiT the server actually used (`DiT <name>`) when the server reports it.
 
 ## Duration and takes
 
-The Duration slider sets the requested clip length in seconds (5 to 240, default 30, sent as `duration_s`). For YuE2 this is used only as a trim ceiling; the full render time is independent of duration.
+The Duration slider sets the requested clip length in seconds (5 to 240, default 30, sent as `duration_s`). For YuE2 this is used only as a trim ceiling; the full render time is independent of duration. MiniMax-M3 ignores it (see the Backend section).
+
+**Bars (next build).** The Bars box beside Duration sets the length in bars instead of seconds: the plugin works out the seconds from the BPM and the host time signature (4/4 when there is none) and sends that as the duration, kept inside 5 to 240 s. `Off` (0, the default) means Duration is used. A Bars value overrides the host loop length. The box is greyed, with a tooltip, for a backend that ignores BPM or duration. The Loop button next to it ("Match host loop") sets Bars to the length of the host loop in whole bars. It is available only in a plugin, with the host playing a position, with looping turned on and a loop of at least one bar; otherwise its tooltip says what is missing.
 
 The Takes slider sets how many takes to request (1 to 8, default 4). SA3 ignores this and returns one. ACE runs takes as serial jobs. YuE2 batch-4 is the most efficient for generating multiple takes.
 
@@ -147,6 +179,10 @@ Sessions saved before v0.5.14 load both controls as Auto.
 
 The Caption box describes the music you want. It is saved with the project, so it is still there after a project reload or after closing and reopening the plugin window.
 
+**History (next build).** The History button at the right end of the Caption label row opens a menu of the 20 most recent captions that were sent in a job (newest first, long ones cut to 70 characters); pick one to put it back in the Caption box. The menu also keeps up to 24 tags: "Add ... as a tag" stores the highlighted text, or the whole caption when nothing is highlighted, as a tag (40 characters at most), and "Remove tag" deletes one. Each tag shows as a small chip in the label row; click a chip to add its text to the caption. History and tags are shared by every LINK instance and are kept between sessions.
+
+**Avoid (next build).** The Avoid box under Caption holds what the music should not have. It is sent as the negative prompt and, on ACE-Step, acts only when Guidance is above 1. SA3 and YuE2 have no such field: with either picked the box is greyed with a tooltip and nothing is sent. Avoid is saved with the project.
+
 ## Lyrics
 
 The Lyrics box under Caption takes multi-line lyrics (section tags like [verse] are passed through as typed). Leave it empty, or tick Instrumental, and no lyrics are sent, so the server makes an instrumental. Ticking Instrumental keeps the text but greys the box out. Lyrics are saved with the project.
@@ -158,6 +194,16 @@ The Seed field fixes the generation seed (0 to 9007199254740927, sent as `seed`)
 The Key menu sends a musical key such as `A minor` (field `key`). Auto omits it. Both settings are saved with the plugin state and are not automatable.
 
 **Variation (0 to 100, added v0.5.13).** At 0 every Generate call sends the same fixed seed. Higher values step the seed by 8 to 1000 per generate and per "+4 more like take N", derived deterministically from the base seed. A random seed (no fixed seed set) is not affected by the Variation slider. This lets you explore variations of a fixed starting point without having to adjust the seed by hand each time.
+
+## Level
+
+The Level box next to Key sets what happens to the peak level of takes (default Peak guard). It applies to every new take that arrives, to a file you add with Add as take..., and to Export WAV; the gain used is shown on the job line.
+
+- **Off:** takes are left untouched.
+- **Peak guard:** a take whose true peak is over -1 dBTP is turned down until it sits at -1 dBTP; quieter takes are not changed.
+- **Normalise -1 dBTP:** every take gets the gain that puts its true peak at -1 dBTP, which may turn it up.
+
+An added file whose true peak is over -1.05 dBTP is always listed as a guarded copy, whatever Level says; your own file is never written.
 
 ## Generate and cancel
 
@@ -177,6 +223,7 @@ The Queue panel, below the job card, lists every generate job in the current ses
 - A job number (`#1`, `#2`, ...) and the caption (or "(no caption)" if empty)
 - A state label: `queued` (waiting its turn), `switching` (asking the server which backend is active and, if it is another one, to make the chosen backend active, before the request is sent; a job never reads `sending` before `switching`), `sending` (the request is being sent to the server, including the upload of a source clip), `running` (accepted by the server, or finished there with takes still downloading), `done`, `partial` (cancelled after some takes had completed; those takes are kept), `failed`, or `cancelled`. The job card header above the queue shows the same word for the selected job (`Job partial`, `Job sending`); only during a backend switch does it differ, reading `Switching to SA3...` where the row reads `switching`
 - A takes counter showing how many takes have downloaded out of the total requested (`2/4`, for example)
+- Progress text on a running job (next build): `Loading model...` while the server loads the model, then the percent done and the time left, for example `45%  ETA 12 s`. When the server gives no time left, the plugin estimates one (`ETA ~12 s`) once the job is over 10 % done and has moved on; before that only the percent shows. The job card above the queue shows the same text.
 
 **Removing a waiting job.** A job that has not yet been sent to the server shows a small `x` on the right side of its card. Clicking `x` removes it from the queue; it is never sent. The `x` goes away as soon as the plugin starts sending the job (state `sending`): from then on the job cannot be removed, only cancelled. Jobs that are running or finished do not show `x` either.
 
@@ -195,6 +242,10 @@ If the takes are still unsaved when the plugin closes, their temporary session f
 ---
 
 ## Takes grid
+
+The TAKES header shows the number of takes in the list. The list has its own controls (next build): a sort box (Newest, Starred first, Tempo) and a Starred only toggle that hides every take without a star. Below the grid are `+4 MORE LIKE` (four new takes near the selected take, with seeds just past its seed) and `CLEAR UNSTARRED` (moves every unstarred take to the Deleted folder; one Undo brings them all back; it says `Nothing to clear: every take is starred` when there is nothing to move).
+
+**Keyboard browse (next build).** With the take list focused: the arrow keys move the selection through the grid and audition each take as it is reached, like a sample browser; Space starts or stops the take under the selection; S stars or unstars it. At the first or last take the key does nothing. The keys act only while the list has focus, not while a text box does.
 
 Takes appear as cells in the scrollable grid as they download. Each cell shows a waveform thumbnail, a star toggle, a `+` button for the Collection and an `x` button to delete the take. Click a cell to select that take for audition. Click the star to mark it as a keeper. A new take (a finished job, Add as take, or a take made in the take editor) is selected as it arrives. A plate at the lower right of the waveform shows the take length in seconds, for example `15.0 s`.
 
@@ -253,9 +304,13 @@ The Collection is a curated store of takes you want to keep across sessions. It 
 
 Click **Edit take** in the Takes header row to open the take editor for the selected take. The editor covers the Generate area; the Source, Takes, Queue and Preview areas stay usable while it is open. The editor works offline, with no HOT-Step server.
 
+![Take editor open on a one-bar kick loop](images/LINK_0.5.24_take_editor.png)
+
 The editor is laid out in five zones: a header strip, a waveform panel with a floating GRID EDIT panel to its right, a transport row, two rows of framed cards, and a footer strip.
 
 **Header strip.** The take file name and file info appear on the left. The POS readout shows the playhead position as bar.beat.tick and seconds (for example `0.4.4 | 0.000 s`). Undo and Redo step through the edit history. Close keeps the current crop points and returns to the main view.
+
+**A/B: original against edit (next build).** A button left of Undo, labelled `A: Edit` or `B: Orig`, compares what you hear against the untouched take. It is not the same as the A and B preset slots in the main window header. A is the edit as it stands (crop, fades, gain, reverse, warp). Click it (or press Ctrl+B) to switch to B, the untouched take at the same position, level matched to the edit so the comparison is not decided by loudness. Click again or press Ctrl+B to switch back. Pressing Play puts it back on A.
 
 **Waveform panel.** The panel holds a ruler in seconds, the warp marker lane, the loop lane, and the waveform (two lanes for stereo). The `S` and `E` crop handles mark the start and end of the crop; the area outside them is dimmed. Drag a handle to move it; Shift + drag places it freely. Handles cannot get closer than 20 ms. Click or drag in the loop lane to set a loop region (green flags with a bar between them). Below the waveform, an overview strip lets you jump to any part of the take by clicking it, and a scroll bar scrolls the view.
 
@@ -307,7 +362,7 @@ Click Play to audition the selected take. Play is shown in every mode and always
 
 **Follow host transport:** this plugin parameter (off by default) brings back the older host-gated preview: the take plays only while the host plays, in sync with the host transport, starting at the playhead position where it was requested (the anchor PPQ).
 
-**Level match:** the Level match toggle normalises the take's RMS to approximately -18 dBFS. This makes quick A/B comparisons more useful. The gain applied is shown next to the toggle. Level match is on by default; you can automate it via the plugin parameter.
+**Level match:** the Level match toggle matches each take to the RMS of the captured source, or to about -18 dBFS RMS when there is no capture. This makes quick A/B comparisons more useful. The gain applied is shown next to the toggle. Level match is on by default; you can automate it via the plugin parameter.
 
 The take is resampled to the host rate on load (Lagrange interpolator). There is a 10 ms crossfade on take switch to avoid clicks.
 
@@ -366,7 +421,7 @@ In Standalone mode there is no host playhead:
 - BPM and key fields are manual input fields (not read from a DAW).
 - The transport is app-owned. Use the Play button to control audition.
 - Source clips are loaded by drag-and-drop or the Drop WAV button; capture is not available.
-- The job queue persists across individual windows (stored in app data).
+- The queue is not saved: closing the Standalone ends it, as described under "Generation queue". Takes already downloaded stay in the stable folder.
 - An audio device picker is available under the standard Standalone settings gear.
 
 ---
@@ -391,15 +446,19 @@ These items are not yet proven in practice. They are listed so you know what to 
 - **Drag to DAW timeline.** Drag to timeline uses the JUCE external drag API (`performExternalDragDropOfFiles`). Tested in Ableton Live on 2026-10-07; Reaper and Bitwig have not been tested by hand. Sandboxed hosts (Logic Pro, Bitwig) may block the file drop.
 
 
-**Known issues in 0.5.18 beta** (full list in [KNOWN_ISSUES.md](KNOWN_ISSUES.md)):
+**Known issues in 0.5.24 beta** (full list in [KNOWN_ISSUES.md](KNOWN_ISSUES.md)):
 
 - **Windows SmartScreen.** The Windows files are not code-signed; SmartScreen warns on first run.
-- **Offbeat downbeat at 3:2.** A take whose tempo estimate is 3:2 off (for example 130 read as 88 bpm) may keep a downbeat off beat 1, which also shifts the bars in its MIDI export.
-- **Quantize dropdown clipped.** In the export row, the quantize dropdown is clipped to "Q..." at the default window size. A fix is due in the next LINK build.
-- **Per-take seeds.** For a fixed-seed multi-take job the server reports one seed for the batch (`seed 11 requested (per-take seeds not reported)`).
+- **Offbeat downbeat at 3:2.** A take whose tempo estimate is 3:2 off (for example 130 read as 88 bpm) may keep a downbeat off beat 1, which also shifts the bars in its MIDI export. The next build finds the grid phase from the take's own onsets, so the downbeat no longer lands between beats; it can still land on the wrong beat of the bar. Only synthetic takes have been tried.
+- **Fit tag and Fit to bars can use two tempos.** When the host stops sending a position, the fit tags keep the last host tempo while Fit to bars starts from the manual BPM. Set the manual BPM to the session tempo, or start the host transport once.
+- **Only ACE-Step uses the reference track.** SA3, YuE2, MiniMax-M3 and HeartMuLa ignore the captured source; SETTINGS says so beside Mode / strength.
+- **Select all in the Caption box.** Ctrl+A may not select all text in the Caption box in a host; double-click or drag to select, or use Shift+Home and Shift+End. Not settled without a host test.
+- **DAW key shown as stars.** The DAW key field masks every character. The next build adds a Show / Hide button; until then clear the field and paste the key again to check it.
+- **Missing HeartMuLa weights.** The server's own error text is shown. The next build shows a plain message first. The server's real wording for missing weights has never been captured, so the match can miss it.
 - **Recovered duplicates.** Switching between a pre-0.5.14 build and a newer one on the same take folders can leave two copies of a recovered take in `recovered_*`. Delete the duplicates by hand.
-- **TAKES and QUEUE counters.** The TAKES header can read 0 and the QUEUE panel `No job yet` while takes and a finished job are on screen.
-- **Mac.** The AU passes Apple's validation but has not been run in a host. Audition playback on Mac is untested. The 0.5.20 Mac Standalone has not yet been launched in a recorded test.
+- **Mac.** The AU passes Apple's validation but has not been run in a host. Audition playback on Mac is untested. The Mac Standalone has not yet been launched in a recorded test.
+
+Fixed since the 0.5.18 list: the clipped Q dropdown in the export row, the TAKES and QUEUE header counters, and per-take seeds (0.5.21: a fixed-seed multi-take job now shows `seed 11, 12, 13`).
 
 See [docs/HOST_TEST.md](HOST_TEST.md) for the checklist that covers these items when first tested in a host.
 
@@ -451,4 +510,4 @@ Each row comes from a saved log or a recorded run, with the build it ran on and 
 | CLAP | macOS | 0.5.18 r2 | CLAP validator | 44 run: 33 passed, 0 failed, 11 skipped | 2026-11-11 |
 | AU | macOS | 0.5.15 | Apple AU validation | Passed | 2026-11-10 |
 
-Apple AU validation has not yet been recorded for 0.5.20; the AU row is the last recorded run.
+No row is recorded yet for 0.5.21 to 0.5.24: the table stops at the last run that has a saved log. Apple AU validation has not been recorded since 0.5.15; the AU row is the last recorded run.

@@ -12,8 +12,10 @@
 #include <map>
 
 static int failures = 0;
+static int checksRun = 0;
 static void check (bool ok, const char* what)
 {
+    ++checksRun;
     std::printf ("%s: %s\n", ok ? "PASS" : "FAIL", what);
     if (! ok)
         ++failures;
@@ -433,6 +435,36 @@ int main()
         }
     }
 
-    std::printf ("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
+    // Card db3bd908 regression guard: per-class features through classifyHits and
+    // buildHitsFile, read back; kick 36, snare 38, closed hat 42, tom 45, crash 49.
+    {
+        std::vector<MidiExport::DrumFeatures> fs {
+            { 0.80, 0.15, 0.05, 0.10 },   // kick
+            { 0.10, 0.70, 0.20, 0.10 },   // snare
+            { 0.02, 0.18, 0.80, 0.05 },   // closed hat
+            { 0.35, 0.64, 0.01, 0.20 },   // low tom
+            { 0.05, 0.25, 0.70, 0.80 } }; // crash
+        const int want[5] = { 36, 38, 42, 45, 49 };
+        const char* nm[5] = { "kick", "snare", "closed hat", "tom", "crash" };
+        const auto cls = MidiExport::classifyHits (fs);
+        std::vector<MidiExport::Hit> hs;
+        for (size_t k = 0; k < cls.size(); ++k)
+            hs.push_back ({ 0.5 * (double) k, 0.8f, cls[k] });
+        const auto mf = MidiExport::buildHitsFile (hs, 120.0, 4);
+        std::vector<int> got;
+        for (int t = 0; t < mf.getNumTracks(); ++t)
+            for (auto* e : *mf.getTrack (t))
+                if (e->message.isNoteOn())
+                    got.push_back (e->message.getNoteNumber());
+        bool ok = got.size() == 5;
+        for (int k = 0; k < 5; ++k)
+        {
+            const int n = k < (int) got.size() ? got[(size_t) k] : -1;
+            std::printf ("  db3bd908 %s: exported note %d (want %d)\n", nm[k], n, want[k]);
+            ok = ok && n == want[k];
+        }
+        check (ok, "db3bd908: kick/snare/hat/tom/crash export distinct GM notes 36/38/42/45/49");
+    }
+    std::printf ("%s (%d checks run, %d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", checksRun, failures);
     return failures == 0 ? 0 : 1;
 }
