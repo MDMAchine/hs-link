@@ -12,6 +12,12 @@
 
 # HOT-STEP LINK
 
+**Built by MDMAchine Audio.** Explore the full plugin suite at **[https://mdmachine.audio/](https://mdmachine.audio/)**.
+
+**[Download the latest release (Windows and macOS)](https://github.com/MDMAchine/hs-link/releases)** | 0 subscriptions, 0 accounts, 0 telemetry | Free and open source (AGPLv3)
+
+![HOT-STEP LINK 0.5.27 plugin: take editor with AUTO-WARP, slicing and A/B](docs/hs_link_gui.png)
+
 A VST3 plugin and Standalone application that connects a DAW (or desktop session) to a running local [HOT-Step](https://github.com/scragnog/HOT-Step-CPP) server. You type a caption, pick a mode, and the plugin sends a generation request over HTTP. Audio generation happens entirely in HOT-Step; the plugin handles host sync, capture, take playback, and drag-out.
 
 **Status: v0.5.27 beta, pre-release.** Rounds R1 through R6 pass the console test suite. Ableton Live was tested by hand on 2026-10-07. Reaper on Windows has one community tester report (0.5.23, not reproduced by the desk); Bitwig and Samplitude are untested; see [Unverified sections](#unverified) below. An unsigned Windows zip (VST3, CLAP, Standalone) is available; see [Install](#install). There is no Mac zip for 0.5.27 yet (0.5.25 had one; auval, pluginval and clap-validator passed on that build, see `docs/test_logs/2026-12-11_link_0525_cut.md`). Mac users can build from source with `tools/build_mac.sh`. The Windows build is unsigned; the Mac build is ad-hoc signed, not notarized. Known issues for this beta are listed in `KNOWN_ISSUES.md` in the download zip; see also [Known issues](#known-issues) below.
@@ -43,9 +49,19 @@ A VST3 plugin and Standalone application that connects a DAW (or desktop session
 
 ---
 
-## Screenshots (0.5.24)
+## What it does
 
-Taken on 0.5.24. There are no 0.5.27 screenshots yet.
+- **DAW-native local generation.** Type a caption in your DAW (or the Standalone), pick a mode and a backend, and the takes come back into a grid you can audition and drag to your timeline. It needs a running local [HOT-Step](https://github.com/scragnog/HOT-Step-CPP) server; the plugin makes no audio by itself. Backends are whatever your server reports: ACE-Step, SA3, YuE2, MiniMax-M3, HeartMuLa.
+- **Formats.** Windows x64: VST3, CLAP, Standalone. macOS (universal, Apple Silicon and Intel): AU, VST3, CLAP, Standalone.
+- **Take Editor with A/B compare and slicing.** Open any take to crop, loop, fade, normalize and splice it. The A/B button (or Ctrl+B) compares your edit against the untouched take, level matched. SLICE puts slice markers on the take (by transient, by beat or by bar) and exports one file per slice.
+- **AUTO-WARP and warp to host.** AUTO-WARP sets the grid to the measured tempo and downbeat, then places warp markers on the tracked beats. Warp to host moves the markers so the whole take plays at your DAW's tempo (the host tempo shows in the Host BPM box when your host reports it).
+- **Multi-stem separation.** The `stems` mode (ACE-Step only) lists the stems your server reports; each stem you keep comes back as its own take, named by the stem.
+- **Drag and export.** Drag a take (warped, if Warp is on) from the grid to your timeline, or export WAV. Drag into real hosts has had little hand testing; see [Unverified](#unverified).
+- **Local only.** The plugin talks to your HOT-Step server over HTTP and nothing else.
+
+## Earlier screenshots (0.5.24)
+
+Taken on 0.5.24. The 0.5.27 editor is the picture at the top of this page.
 
 Take editor with a loop selected, the GRID EDIT panel and the edit cards:
 
@@ -164,6 +180,16 @@ Copy them like this (the two Common Files folders need administrator rights):
 
 Windows may block files that came from a downloaded zip. If the host does not see the plugin, right-click the zip before extracting, open Properties, tick **Unblock**, then extract again.
 
+### macOS: clearing the quarantine flag
+
+The Mac bundles are ad-hoc signed, not notarized, so macOS (Sequoia 15 and later especially) may refuse to open them the first time. After unzipping, clear the flag in Terminal, then copy the plugins to your plugin folders (`~/Library/Audio/Plug-Ins/Components`, `.../VST3`, `.../CLAP`; the Standalone goes in `/Applications`):
+
+```sh
+xattr -dr com.apple.quarantine ~/Downloads/<Unzipped_Folder>
+```
+
+Step-by-step notes are in `docs/mac/QUICKSTART_MAC.md`.
+
 ### Rescan in your host
 
 Close and reopen the host if it was open during the install, then rescan:
@@ -231,7 +257,8 @@ The key is stored per user in your application data folder (`HOT-Step/LINK.setti
 
 ## Website and support
 
-- Website: <https://mdmachine.audio>
+- Website: <https://mdmachine.audio/>
+- Downloads: the [Releases page](https://github.com/MDMAchine/hs-link/releases)
 - Support and bug reports: <support@mdmachine.audio>. Please include the plugin version (0.5.27), your host (or Standalone), your OS, and the steps that led to the problem.
 
 ---
