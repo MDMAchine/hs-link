@@ -131,4 +131,40 @@ bool inject (const juce::File& wav, double bpm, juce::String* error)
     }
     return true;
 }
+
+double readTempo (const juce::File& wav)
+{
+    // Chunk headers only: the audio data is skipped with a seek, never loaded.
+    juce::FileInputStream in (wav);
+    if (! in.openedOk())
+        return 0.0;
+    uint8_t h[12];
+    if (in.read (h, 12) != 12 || std::memcmp (h, "RIFF", 4) != 0 || std::memcmp (h + 8, "WAVE", 4) != 0)
+        return 0.0;
+    const juce::int64 total = in.getTotalLength();
+    for (int chunks = 0; chunks < 256; ++chunks)
+    {
+        uint8_t c[8];
+        if (in.read (c, 8) != 8)
+            return 0.0;
+        const uint32_t size = rd32 (c + 4);
+        const juce::int64 bodyAt = in.getPosition();
+        if (bodyAt + (juce::int64) size > total)
+            return 0.0;
+        if (std::memcmp (c, "acid", 4) == 0)
+        {
+            uint8_t a[24];
+            if (size < 24 || in.read (a, 24) != 24)
+                return 0.0;
+            if ((rd32 (a) & 0x01u) != 0) // one-shot: the tempo field means nothing
+                return 0.0;
+            float t = 0.0f;
+            std::memcpy (&t, a + 20, 4); // little endian host, as the file
+            return std::isfinite (t) && t >= (float) kMinTempo && t <= (float) kMaxTempo ? (double) t : 0.0;
+        }
+        if (! in.setPosition (bodyAt + (juce::int64) size + (size & 1u)))
+            return 0.0;
+    }
+    return 0.0;
+}
 }

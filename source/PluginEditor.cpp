@@ -515,6 +515,7 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
     modeBox.addItem ("text2music", 1);
     modeBox.addItem ("repaint", 2);
     modeBox.addItem ("lego", 3);
+    modeBox.addItem ("stems", 4);
     modeBox.setSelectedId (1, juce::dontSendNotification);
     addAndMakeVisible (modeBox);
     strengthEditor.setInputRestrictions (4, "0123456789.");
@@ -539,6 +540,22 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
     // kDim measured 4.19:1 from pixels at this size on the popover plate; 15 % toward kText reads 4.5:1 or better.
     refLockNote.setColour (juce::Label::textColourId, kDim.interpolatedWith (kText, 0.15f));
     addChildComponent (refLockNote);
+    stemsCaption.setFont (juce::FontOptions (11.0f));
+    stemsCaption.setColour (juce::Label::textColourId, kDim);
+    stemsGateNote.setFont (juce::FontOptions (10.0f));
+    stemsGateNote.setJustificationType (juce::Justification::centredLeft);
+    stemsGateNote.setMinimumHorizontalScale (0.6f);
+    stemsGateNote.setColour (juce::Label::textColourId, kAmberA);
+    for (auto* b : { &stemsKeepButton, &stemsRemoveButton })
+    {
+        b->setRadioGroupId (7741);
+        b->setClickingTogglesState (true);
+    }
+    stemsKeepButton.onClick = [this] { if (stemsKeepButton.getToggleState()) { proc.setStemsOp ("keep"); rebuildStemsUi(); } };
+    stemsRemoveButton.onClick = [this] { if (stemsRemoveButton.getToggleState()) { proc.setStemsOp ("remove"); rebuildStemsUi(); } };
+    for (juce::Component* c : { (juce::Component*) &stemsCaption, (juce::Component*) &stemsKeepButton,
+                                (juce::Component*) &stemsRemoveButton, (juce::Component*) &stemsGateNote })
+        addChildComponent (c);
     // Same pattern as the Mode-row note: right-aligned in the "DAW key" caption row, warning colour.
     keySaveNote.setFont (juce::FontOptions (10.0f));
     keySaveNote.setJustificationType (juce::Justification::centredRight);
@@ -586,6 +603,9 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
             return fitHostBpm (standalone, proc.hostSync, proc.getManualBpm()); // teeth: the B3 bug
         return (standalone || ! proc.hostSync.hostSyncActive.load (std::memory_order_relaxed)) ? 0.0 : proc.hostSync.tempoForCascade();
     };
+    // HOST pill beside Target BPM: the choice lives in the plugin state (on by default).
+    takeEditor.onGetHostFollow = [this] { return proc.getTakeHostFollow(); };
+    takeEditor.onSetHostFollow = [this] (bool on) { proc.setTakeHostFollow (on); };
     // Stretch to fit: the take the Apply made, looked up by its name now (a copy of the list, no disk IO).
     takeEditor.onStretch = [this] (const juce::String& name, double fromBpm, double toBpm)
     {
@@ -1020,7 +1040,7 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
                                    : "repaint region = host loop, relative to the capture start",
                         juce::dontSendNotification);
     addAndMakeVisible (regionInfo);
-    modeBox.onChange = [this] { proc.setModeId (modeBox.getSelectedId()); if (proc.getSelectedBackendId() == "ace") proc.setAceModeId (modeBox.getSelectedId()); refreshJob(); };
+    modeBox.onChange = [this] { proc.setModeId (modeBox.getSelectedId()); if (proc.getSelectedBackendId() == "ace") proc.setAceModeId (modeBox.getSelectedId()); rebuildStemsUi(); refreshJob(); };
     manualBpm.onValueChange = [this] { proc.setManualBpm (manualBpm.getValue()); };
 
     // Presets + A/B
@@ -1147,6 +1167,8 @@ HotStepLinkEditor::HotStepLinkEditor (HotStepLinkProcessor& p)
                                 (juce::Component*) &keySaveNote,
                                 (juce::Component*) &modeCaption, (juce::Component*) &modeBox,
                                 (juce::Component*) &strengthEditor, (juce::Component*) &refLockNote,
+                                (juce::Component*) &stemsCaption, (juce::Component*) &stemsKeepButton,
+                                (juce::Component*) &stemsRemoveButton, (juce::Component*) &stemsGateNote,
                                 (juce::Component*) &backendCaption, (juce::Component*) &backendBox,
                                 (juce::Component*) &aceModelCaption, (juce::Component*) &aceModelBox,
                                 (juce::Component*) &regionCaption, (juce::Component*) &regionStartEditor,
@@ -1361,12 +1383,12 @@ bool HotStepLinkEditor::JobLabel::lineIsCut() const
     const auto box = getBorderSize().subtractedFrom (getLocalBounds());
     if (box.getWidth() <= 2 || box.getHeight() <= 0 || getText().isEmpty())
         return false;
-    const auto font = getFont();
+    const auto labelFont = getFont();
     juce::AttributedString as;
-    as.append (getText(), font);
+    as.append (getText(), labelFont);
     juce::TextLayout tl;
     tl.createLayout (as, (float) box.getWidth() - 2.0f);
-    const int maxLines = juce::jmax (1, (int) ((float) box.getHeight() / font.getHeight()));
+    const int maxLines = juce::jmax (1, (int) ((float) box.getHeight() / labelFont.getHeight()));
     return tl.getNumLines() > maxLines || tl.getWidth() > (float) box.getWidth();
 }
 
@@ -2495,8 +2517,10 @@ void HotStepLinkEditor::refreshJob()
     const bool needSrc = HotStepLinkProcessor::modeNeedsSource (modeBox.getText());
     const bool srcOk = ! needSrc || proc.sourceLoaded(); // state only; the file is checked on Generate
     // while a job runs, Generate queues the next one; offline it is blocked (banner over it)
-    generateButton.setEnabled (srcOk && lastServerOnline);
+    const auto stemsWhy = stemsIssue();
+    generateButton.setEnabled (srcOk && lastServerOnline && stemsWhy.isEmpty());
     generateButton.setTooltip (! lastServerOnline ? juce::String ("HOT-Step is not reachable: see the banner, then Retry")
+                               : stemsWhy.isNotEmpty() ? stemsWhy
                                : srcOk ? juce::String()
                                      : modeBox.getText() + " needs a source clip first: "
                                            + (standalone ? "drop a WAV" : "arm Capture and play the host"));
@@ -2888,9 +2912,14 @@ bool HotStepLinkEditor::openTakeEditor()
         t.tempoText = editorTempoText (fc);
         // The grid of the snap toggle and the beat ruler: the test of requestTakeEdit.
         t.grid = takeEditorGridOf (fc);
+        // The tempo the take is known by from outside: the one in its file name, else the one asked of the
+        // generator (below). Never the Target BPM (fc), never a measurement: AUTO-WARP anchors on it.
+        t.fileBpm = cell.resolved.source == TempoResolve::Source::fileName ? cell.resolved.bpm : 0.0;
         for (const auto& e : proc.getTakes()) // a copy, no disk IO
             if (e.temp == cell.temp)
             {
+                if (! (t.fileBpm > 0.0) && e.bpm > 0.0)
+                    t.fileBpm = e.bpm;
                 t.edit = e.edit;
                 t.warpMarkers = e.warpMarkers; // C1: the stored warp
                 t.warpMarkersEdited = e.warpMarkersEdited;
@@ -3541,14 +3570,14 @@ juce::StringArray buildMidiFilesForDrag (const MidiBuildInputs& in, const juce::
 
 juce::File midiDragTempRoot()
 {
-    return juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("HOTSTEP_LINK_midi");
+    return juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (juce::String (kHslTempFolder) + "_midi");
 }
 
 int clearMidiDragTempRoot (const juce::File& root, juce::RelativeTime minAge, juce::Time now)
 {
     if (now == juce::Time())
         now = juce::Time::getCurrentTime();
-    if (root.getFileName() != "HOTSTEP_LINK_midi" || ! root.isDirectory())
+    if (root.getFileName() != juce::String (kHslTempFolder) + "_midi" || ! root.isDirectory())
         return -1;
 #if defined (HSLINK_TEETH_MIDI_CLEAN_PARENT)
     const auto target = root.getParentDirectory();
@@ -3923,6 +3952,11 @@ void HotStepLinkEditor::applyModeGating (const DawStatus& st)
     // Repaint needs a non-turbo DiT, lego needs the base model.
     const bool nonTurbo = st.online && st.nonTurboAvailable;
     const bool base = st.online && st.baseAvailable;
+    if (st.stemNames != lastStemNames)
+    {
+        lastStemNames = st.stemNames;
+        rebuildStemsUi();
+    }
     if (gatingInit && nonTurbo == lastNonTurbo && base == lastBase && st.online == lastOnline)
         return;
     gatingInit = true;
@@ -3993,6 +4027,99 @@ void HotStepLinkEditor::dismissRefHint()
 
 // Only ACE-Step reads reference audio (src_audio): repaint, lego and the strength box lock
 // for any other backend, with a note beside the row saying why. Message thread.
+// The tick boxes draw their text with the stock toggle look: tick = 1.1 x font, text starts 10 px after it and
+// shrinks when it does not fit (backing_vocals came out tiny in 3 columns). Pick the most columns where every
+// name fits at full size, inside the popover's 276 px content width.
+int HotStepLinkEditor::stemCols() const
+{
+    const float fs = juce::jmin (15.0f, (float) kStemRowH * 0.75f);
+    const juce::Font f { juce::FontOptions (fs) };
+    float need = 0.0f;
+    for (const auto& n : lastStemNames)
+        need = juce::jmax (need, juce::GlyphArrangement::getStringWidth (f, n) + fs * 1.1f + 12.0f);
+    constexpr int avail = 276;
+    if (need <= (float) (avail / kStemCols))
+        return kStemCols;
+    return need <= (float) (avail / 2) ? 2 : 1;
+}
+
+int HotStepLinkEditor::stemsBlockHeight() const
+{
+    if (! stemsModeOn())
+        return 0;
+    const int cols = stemCols();
+    const int rows = juce::jmax (1, (lastStemNames.size() + cols - 1) / cols);
+    return 16 + 26 + 4 + rows * kStemRowH + 4 + 18 + 8;
+}
+
+juce::String HotStepLinkEditor::stemsIssue() const
+{
+    if (! stemsModeOn())
+        return {};
+    const auto be = proc.getSelectedBackendId();
+    // The tick list is the engine's own list: with none reported there is nothing valid to send.
+    if (be == "ace" && lastStemNames.isEmpty())
+        return "the server has not listed any stems";
+    return DawJobRequest::stemsRequestIssue ("stems", be, proc.getStemsOp(), proc.getStemNames(), lastStemNames);
+}
+
+void HotStepLinkEditor::rebuildStemsUi()
+{
+    const bool on = stemsModeOn();
+    bool same = stemTicks.size() == lastStemNames.size();
+    for (int i = 0; same && i < stemTicks.size(); ++i)
+        same = stemTicks[i]->getButtonText() == lastStemNames[i];
+    if (! same)
+    {
+        stemTicks.clear();
+        for (const auto& n : lastStemNames)
+        {
+            auto* t = stemTicks.add (new juce::ToggleButton (n));
+            settingsPopover.addChildComponent (t);
+            t->onClick = [this]
+            {
+                juce::StringArray picked;
+                for (auto* b : stemTicks)
+                    if (b->getToggleState())
+                        picked.add (b->getButtonText());
+                proc.setStemNames (picked);
+                rebuildStemsUi();
+            };
+        }
+    }
+    auto names = proc.getStemNames();
+    if (! lastStemNames.isEmpty())
+    {
+        // Drop picks the engine no longer lists, so the request never carries a name it did not report.
+        juce::StringArray kept;
+        for (const auto& n : names)
+            if (lastStemNames.contains (n))
+                kept.add (n);
+        if (kept != names)
+            proc.setStemNames (kept);
+        names = kept;
+    }
+    for (auto* t : stemTicks)
+    {
+        t->setToggleState (names.contains (t->getButtonText()), juce::dontSendNotification);
+        t->setVisible (on);
+    }
+    const bool remove = proc.getStemsOp() == "remove";
+    stemsKeepButton.setToggleState (! remove, juce::dontSendNotification);
+    stemsRemoveButton.setToggleState (remove, juce::dontSendNotification);
+    for (juce::Component* c : { (juce::Component*) &stemsCaption, (juce::Component*) &stemsKeepButton, (juce::Component*) &stemsRemoveButton })
+        c->setVisible (on);
+    const auto why = DawJobRequest::testHideStemsGate ? juce::String() : stemsIssue();
+    stemsGateNote.setText (why, juce::dontSendNotification);
+    stemsGateNote.setVisible (on && why.isNotEmpty());
+    if (stemsBlockHeight() != lastStemsBlockH || ! same)
+    {
+        lastStemsBlockH = stemsBlockHeight();
+        resized();
+    }
+    refreshJob();
+}
+
 void HotStepLinkEditor::applyBackendRefLock()
 {
     const auto bid = proc.getSelectedBackendId();
@@ -4002,9 +4129,10 @@ void HotStepLinkEditor::applyBackendRefLock()
     const bool base = lastBase && ace;
     modeBox.setItemEnabled (2, nonTurbo);
     modeBox.setItemEnabled (3, base);
+    modeBox.setItemEnabled (4, ace);
     juce::String tip ("text2music: always available");
     if (! ace)
-        tip << "\nrepaint, lego: " << (autoB ? "pick a backend to use reference audio" : "need the ACE-Step backend");
+        tip << "\nrepaint, lego, stems: " << (autoB ? "pick a backend to use reference audio" : "need the ACE-Step backend");
     else
         tip << "\nrepaint: " << (lastNonTurbo ? "available" : "needs a non-turbo DiT model on the server")
             << "\nlego: " << (lastBase ? "available" : "needs the base DiT model on the server");
@@ -4019,7 +4147,7 @@ void HotStepLinkEditor::applyBackendRefLock()
         refLockNote.setText (note, juce::dontSendNotification);
     refLockNote.setVisible (note.isNotEmpty());
     const int id = modeBox.getSelectedId();
-    if ((id == 2 && ! nonTurbo) || (id == 3 && ! base))
+    if ((id == 2 && ! nonTurbo) || (id == 3 && ! base) || (id == 4 && ! ace))
     {
         // Leaving ACE-Step: keep the ACE mode so switching back restores it.
         if (! ace)
@@ -4030,7 +4158,7 @@ void HotStepLinkEditor::applyBackendRefLock()
     else if (ace && id == 1)
     {
         const int saved = proc.getAceModeId();
-        if ((saved == 2 && nonTurbo) || (saved == 3 && base))
+        if ((saved == 2 && nonTurbo) || (saved == 3 && base) || saved == 4)
         {
             modeBox.setSelectedId (saved, juce::dontSendNotification);
             proc.setModeId (saved);
@@ -4645,7 +4773,7 @@ void HotStepLinkEditor::resized()
     // SETTINGS popover: the SETUP form, anchored under the SETTINGS button.
     {
         const int pw = 300;
-        int ph = 12 + 24 + 5 * (16 + 26 + 8) + 16 + 34 + 34 + (standalone ? 30 : 0);
+        int ph = 12 + 24 + 5 * (16 + 26 + 8) + 16 + 34 + 34 + (standalone ? 30 : 0) + stemsBlockHeight();
         auto pb = juce::Rectangle<int> (settingsButton.getRight() - pw, headerArea.getBottom() + 4, pw, ph);
         settingsPopover.setBounds (pb.constrainedWithin (getLocalBounds()));
         auto a = settingsPopover.getLocalBounds().reduced (12, 10);
@@ -4686,6 +4814,24 @@ void HotStepLinkEditor::resized()
             row.removeFromLeft (gap);
             strengthEditor.setBounds (row);
             a.removeFromTop (8);
+        }
+        if (const int sh = stemsBlockHeight(); sh > 0)
+        {
+            // Keep/remove stems: caption, the two-way toggle, the engine's stems in a 3-column grid, the gate note.
+            auto sb = a.removeFromTop (sh);
+            stemsCaption.setBounds (sb.removeFromTop (16));
+            auto tr = sb.removeFromTop (26);
+            stemsKeepButton.setBounds (tr.removeFromLeft ((tr.getWidth() - gap) / 2));
+            tr.removeFromLeft (gap);
+            stemsRemoveButton.setBounds (tr);
+            sb.removeFromTop (4);
+            const int cols = stemCols();
+            const int cw = juce::jmax (1, sb.getWidth() / cols);
+            for (int i = 0; i < stemTicks.size(); ++i)
+                stemTicks[i]->setBounds (sb.getX() + (i % cols) * cw, sb.getY() + (i / cols) * kStemRowH, cw, kStemRowH);
+            const int rows = juce::jmax (1, (lastStemNames.size() + cols - 1) / cols);
+            sb.removeFromTop (rows * kStemRowH + 4);
+            stemsGateNote.setBounds (sb.removeFromTop (18));
         }
         field (a, backendCaption, backendBox, 26);
         field (a, aceModelCaption, aceModelBox, 26);
@@ -4838,10 +4984,10 @@ void HotStepLinkEditor::resized()
         // PREVIEW (audition + export) under GENERATE, freed by moving TAKES right.
         if (exportPathLabel.isVisible())
         {
-            auto row = a.removeFromBottom (22);
-            showExportButton.setBounds (row.removeFromRight (104));
-            row.removeFromRight (gap);
-            exportPathLabel.setBounds (row);
+            auto exportRow = a.removeFromBottom (22);
+            showExportButton.setBounds (exportRow.removeFromRight (104));
+            exportRow.removeFromRight (gap);
+            exportPathLabel.setBounds (exportRow);
             a.removeFromBottom (4);
         }
         auto exp = a.removeFromBottom (26);
@@ -5218,6 +5364,23 @@ void TakeCell::paint (juce::Graphics& g)
         g.setFont (juce::FontOptions (10.0f));
         nameArea.removeFromRight (4);
     }
+    if (generator.isNotEmpty())
+    {
+        // Generator pill (TakeGrid::generatorLabelOf) at the left of the name; dropped when the name would be squeezed.
+        const int pw = TakeGrid::generatorPillWidth (nameArea.getWidth() - 4, (int) std::ceil (lengthTextWidth (generator)));
+        if (pw > 0)
+        {
+            auto pill = nameArea.removeFromLeft (pw).reduced (0, 2);
+            nameArea.removeFromLeft (4);
+            g.setColour (kLav.withAlpha (0.18f));
+            g.fillRoundedRectangle (pill.toFloat(), 3.0f);
+            g.setColour (kLav);
+            g.setFont (juce::FontOptions (9.0f, juce::Font::bold));
+            g.drawText (generator, pill, juce::Justification::centred, true);
+            g.setColour (kDim);
+            g.setFont (juce::FontOptions (10.0f));
+        }
+    }
     g.drawText (label, nameArea, juce::Justification::centredLeft, true);
     ri.removeFromTop (4);
     if (missing)
@@ -5560,6 +5723,7 @@ void TakeListComponent::setTakes (const std::vector<TakeGrid::Cell>& shownCells,
         cells[i]->setTempoTag (TakeGrid::tempoTagOf (m.tempoState, m.tempo, m.resolved));
         cells[i]->setFitTag (TakeGrid::fitTagOf (m.fitLen, m.fitTempo), m.fitScore);
         cells[i]->setLengthText (TakeGrid::lengthTextOf (m.durationS));
+        cells[i]->setGeneratorLabel (m.generator);
     }
 }
 

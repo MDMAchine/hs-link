@@ -745,6 +745,17 @@ namespace TakeEditorMath
         return juce::String (fit.bars) + (fit.bars == 1 ? " bar, " : " bars, ") + (fit.leftoverMs >= 0.0 ? "+" : "") + juce::String (fit.leftoverMs, 1) + " ms";
     }
 
+    double warpPreviewRatio (double targetBpm, double gridBpm)
+    {
+        const double t = fitTempo (targetBpm), g = fitTempo (gridBpm);
+        return t > 0.0 && g > 0.0 ? t / g : 0.0;
+    }
+
+    juce::String warpRatioText (double ratio)
+    {
+        return ratio > 0.0 && std::isfinite (ratio) ? "ratio " + juce::String (ratio, 3) : juce::String();
+    }
+
     double fitTempoFromHost (double hostBpm)
     {
         const double host = fitTempo (hostBpm);
@@ -1017,6 +1028,18 @@ TakeEditorPanel::TakeEditorPanel()
     tempoField.setText (TakeEditorMath::fitFieldText (fitBpm), juce::dontSendNotification);
     tempoField.onTextChange = [this] { tempoTyped(); };
     addAndMakeVisible (tempoField);
+    hostPill.setClickingTogglesState (false); // the state is hostFollow, set in code
+    hostPill.setTooltip ("On: Target BPM follows the host tempo live. Off: the tempo typed in the field is kept. Typing a tempo turns HOST off.");
+    hostPill.onClick = [this] { hostPillClicked(); };
+    hostPill.setEnabled (false);
+    addAndMakeVisible (hostPill);
+    warpRatioLabel.setFont (juce::FontOptions (9.0f, juce::Font::bold));
+    warpRatioLabel.setJustificationType (juce::Justification::centredLeft);
+    warpRatioLabel.setMinimumHorizontalScale (1.0f);
+    warpRatioLabel.setColour (juce::Label::textColourId, kDim);
+    warpRatioLabel.setTooltip ("Live warp preview: Target BPM / Grid BPM, the stretch the warp applies to the whole take.");
+    warpRatioLabel.setInterceptsMouseClicks (false, false);
+    addAndMakeVisible (warpRatioLabel);
     barsLabel.setFont (juce::FontOptions (11.0f));
     barsLabel.setMinimumHorizontalScale (1.0f);
     barsLabel.setColour (juce::Label::textColourId, kText);
@@ -1055,12 +1078,12 @@ TakeEditorPanel::TakeEditorPanel()
     addAndMakeVisible (repeatsBox);
     updateExportText();
     cancelButton.setTooltip ("Close and put the crop points back as they were when the editor was opened");
-    applyButton.setTooltip ("Make a new take from the part between the two handles. This take is not changed.");
+    applyButton.setTooltip ("Make a new take from what is set: the part between the two handles, a warp (rendered in), the grid and the fades or gain. This take is not changed.");
     applyButton.setComponentID ("pink");
     closeButton.onClick = [this] { close (false); };
     cancelButton.onClick = [this] { close (true); };
     resetButton.onClick = [this] { resetCrop(); };
-    applyButton.onClick = [this] { applyCrop(); };
+    applyButton.onClick = [this] { sendToTakes(); };
     for (auto* b : { &closeButton, &resetButton, &cancelButton, &applyButton, &exportButton })
         addAndMakeVisible (*b);
     // Audition: the left end of the zoom row.
@@ -1639,8 +1662,12 @@ void TakeEditorPanel::loopBodyDragForTest (juce::int64 pressFrame, juce::int64 n
 
 double TakeEditorPanel::warpTargetBpm() const
 {
-    const double host = onWarpHostBpm ? TakeEditorMath::fitTempoFromHost (onWarpHostBpm()) : 0.0;
-    return host > 0.0 ? host : TakeEditorMath::fitTempo (fitBpm);
+    // HOST on: the host tempo, live. HOST off: the tempo in the field; the host tempo only while none is set.
+    const double host = hostTempoNow();
+    if (hostFollow && host > 0.0)
+        return host;
+    const double typed = TakeEditorMath::fitTempo (fitBpm);
+    return typed > 0.0 ? typed : host;
 }
 
 void TakeEditorPanel::warpToHost()
@@ -1657,7 +1684,7 @@ void TakeEditorPanel::warpToHost()
     }
     warpHostNote = {};
     syncFooterLine();
-    const double to = warpTargetBpm();
+    const double to = hostBpm; // Warp to host always goes to the host tempo, whatever the HOST pill says
     if (! opened || waiting || warpMarkers.size() < 2 || ! (to > 0.0) || ! gridIsUsable())
         return;
     const Step step (*this);
@@ -1708,14 +1735,50 @@ int TakeEditorPanel::autoWarp()
     info.level = (int) r.level;
     info.confidence = r.confidence;
     const bool certain = r.level >= TempoMeasure::Level::medium && TakeEdit::gridUsable (r.bpm, r.downbeatSec);
+    // A tempo the take is known by from outside (file name, the asked generator tempo) anchors the octave
+    // and the 3:2 choice: a measurement that is not that tempo or an octave of it is not taken as the grid.
+    // The Target BPM never enters here: it only places the markers, below.
+    const double fileBpm = take.fileBpm > 0.0 && TakeEdit::gridUsable (take.fileBpm, 0.0) ? take.fileBpm : 0.0;
+    bool anchored = false;
+    double useBpm = r.bpm, useDownbeat = r.downbeatSec, useSnapped = r.downbeatSnappedSec;
+    if (certain && fileBpm > 0.0)
+    {
+        const double ratio = r.bpm / fileBpm;
+        const double oct = std::round (std::log2 (ratio));
+        const double octRatio = ratio / std::pow (2.0, oct);
+        const bool octaveOfFile = std::abs (octRatio - 1.0) <= TempoMeasure::kHintOctaveTol;
+        // 3:2, 4:3 and their inverses at any octave (folded into 1..2): the false locks of a swung or triplet pulse
+        const double folded = ratio / std::pow (2.0, std::floor (std::log2 (ratio)));
+        const bool metrical = std::abs (folded / 1.5 - 1.0) <= TempoMeasure::kHintOctaveTol || std::abs (folded / (4.0 / 3.0) - 1.0) <= TempoMeasure::kHintOctaveTol;
+        if (octaveOfFile && oct == 0.0)
+        {
+            // agrees with the file tempo: the measurement is the more exact figure, as before
+        }
+        else if (octaveOfFile)
+        {
+            anchored = true; // an octave of the file tempo: the file tempo's octave, the measured downbeat stands
+            useBpm = fileBpm;
+        }
+        else if (metrical || r.level < TempoMeasure::Level::high)
+        {
+            anchored = true; // 3:2 or another tempo that is not the file's, not certain enough to replace it
+            useBpm = fileBpm;
+            useDownbeat = useSnapped = take.grid.downbeatSec >= 0.0 ? take.grid.downbeatSec : 0.0;
+        }
+    }
+    info.fileBpm = fileBpm;
+    info.measuredBpm = r.bpm;
+    info.anchored = anchored;
     std::vector<double> beats;
     if (certain)
     {
         TakeEdit::GridEdit e;
         e.set = true;
-        e.bpm = r.bpm;
-        e.downbeatSec = r.downbeatSec;
-        if (e != take.gridEdit)
+        e.bpm = useBpm;
+        e.downbeatSec = useDownbeat;
+        // Anchored on the file tempo: the grid already at that tempo is left as it is (no stored copy of a guess).
+        const bool leaveGrid = anchored && take.grid.bpm > 0.0 && std::abs (take.grid.bpm / useBpm - 1.0) <= 0.005;
+        if (! leaveGrid && e != take.gridEdit)
             storeGridEdit (e);
         std::vector<double> on, st;
         on.reserve (r.topOnsets.size());
@@ -1726,7 +1789,7 @@ int TakeEditorPanel::autoWarp()
             st.push_back (o.strength);
         }
         if (! on.empty())
-            beats = WarpMarkers::trackBeats (on, st, r.bpm, r.downbeatSnappedSec, (double) length / sampleRate);
+            beats = WarpMarkers::trackBeats (on, st, useBpm, useSnapped, (double) length / sampleRate);
     }
     info.bpm = take.grid.bpm;
     info.downbeatSec = take.grid.downbeatSec;
@@ -1757,6 +1820,17 @@ int TakeEditorPanel::autoWarp()
             warpBuilt = true;
             markersEdited = true;
         }
+    }
+    if (! autoWarpOpening)
+    {
+        // Never a silent no-op: say on screen what AUTO-WARP did, in the status line.
+        const auto pct = juce::String ((int) std::lround (r.confidence * 100.0)) + "%";
+        if (info.markers == 0)
+            setResult (certain ? "AUTO-WARP: no beats tracked at " + juce::String (info.bpm, 2) + " bpm, markers stay on the grid"
+                               : "AUTO-WARP: tempo confidence " + pct + " is too low, markers stay on the grid",
+                       toneNothing);
+        else if (anchored)
+            setResult ("AUTO-WARP kept " + juce::String (info.bpm, 2) + " bpm (file), the measured " + juce::String (r.bpm, 2) + " bpm disagreed", toneHint);
     }
     lastAutoWarp = info;
     refreshButtons();
@@ -2272,12 +2346,65 @@ void TakeEditorPanel::tempoTyped()
     {
         fitBpm = userBpm = v;
         tempoByUser = true;
+        if (hostTempoNow() > 0.0)
+            setHostFollow (false); // a typed tempo unlocks a custom Target BPM
     }
     // What is shown is what is used: the limited value, or the one before when the text was no tempo
     // (empty while no tempo is set: never 120 and never 0.00).
     tempoField.setText (TakeEditorMath::fitFieldText (fitBpm), juce::dontSendNotification);
+    refreshHostPill();
     refreshTexts();
     refreshButtons();
+}
+
+double TakeEditorPanel::hostTempoNow() const
+{
+    return onWarpHostBpm ? TakeEditorMath::fitTempoFromHost (onWarpHostBpm()) : 0.0;
+}
+
+void TakeEditorPanel::setHostFollow (bool on)
+{
+    hostFollow = on;
+    if (onSetHostFollow)
+        onSetHostFollow (on);
+    refreshHostPill();
+}
+
+void TakeEditorPanel::followHostNow()
+{
+    const double h = hostTempoNow();
+    if (! (h > 0.0) || h == fitBpm)
+        return;
+    fitBpm = h;
+    tempoField.setText (TakeEditorMath::fitFieldText (fitBpm), juce::dontSendNotification);
+    refreshTexts();
+    refreshButtons();
+}
+
+void TakeEditorPanel::hostPillClicked()
+{
+    if (! (hostTempoNow() > 0.0))
+        return; // no host tempo: nothing to follow
+    setHostFollow (! hostFollow);
+    if (hostFollow)
+        followHostNow();
+    refreshWarpRatio();
+}
+
+void TakeEditorPanel::refreshHostPill()
+{
+    hostPill.setEnabled (opened && hostTempoNow() > 0.0);
+    hostPill.setToggleState (hostFollowing(), juce::dontSendNotification);
+}
+
+double TakeEditorPanel::warpPreviewRatio() const
+{
+    return opened ? TakeEditorMath::warpPreviewRatio (warpTargetBpm(), take.grid.bpm) : 0.0;
+}
+
+void TakeEditorPanel::refreshWarpRatio()
+{
+    warpRatioLabel.setText (warpButton.getToggleState() ? TakeEditorMath::warpRatioText (warpPreviewRatio()) : juce::String(), juce::dontSendNotification);
 }
 
 void TakeEditorPanel::stretchToFit()
@@ -2451,7 +2578,15 @@ void TakeEditorPanel::open (const Take& t)
     waitTicket = 0; // an Apply of the take shown before is no longer waited for
     stretchName.clear();
     const double takeTempo = TakeEditorMath::teMutant (TakeEditorMath::mutFitIgnoresTakeBpm) ? 0.0 : TakeEditorMath::fitTempo (t.takeBpm);
-    if (takeTempo > 0.0)
+    if (onGetHostFollow)
+        hostFollow = onGetHostFollow(); // the saved choice; without a store the panel keeps its own across takes
+    if (hostFollowing())
+    {
+        // HOST on with a host tempo: Target BPM is the host tempo (live in tick()), not the take's.
+        fitBpm = hostTempoNow();
+        tempoField.setText (TakeEditorMath::fitFieldText (fitBpm), juce::dontSendNotification);
+    }
+    else if (takeTempo > 0.0)
     {
         // The take has a tempo: the field starts from it; a typed tempo is kept for the next take.
         fitBpm = takeTempo;
@@ -2469,6 +2604,7 @@ void TakeEditorPanel::open (const Take& t)
         fitBpm = TakeEditorMath::fitTempoFromHost (onHostBpm ? onHostBpm() : 0.0);
         tempoField.setText (TakeEditorMath::fitFieldText (fitBpm), juce::dontSendNotification);
     }
+    refreshHostPill();
     loadHistory(); // R4: undo is per take; C3: kept across Close and reopen
     zoom = 1.0; // a new take opens whole
     viewStart = 0;
@@ -2543,6 +2679,10 @@ void TakeEditorPanel::tick()
     }
     refreshAudition();
     refreshHostBpm();
+    if (hostFollowing() && ! tempoField.isBeingEdited())
+        followHostNow(); // HOST on: a host tempo change is Target BPM at once
+    refreshHostPill();
+    refreshWarpRatio();
     if (onAuditionRegion && length > 0)
     {
         // A moved loop brace reaches the audition at the next tick, playing or not.
@@ -4179,7 +4319,7 @@ juce::String TakeEditorPanel::warpLabelFor (double pct, int x0, int x1, juce::Re
     const auto mut = TakeEditorMath::teMutantId();
     if (std::abs (pct - 100.0) < 0.5 && mut != TakeEditorMath::mutWarpNoNear100Skip && mut != TakeEditorMath::mutWarpNoFlagClear)
         return {};
-    const auto flags = cropFlagRects();
+    const auto cropFlags = cropFlagRects();
     const auto plate = [&] (const juce::String& t, int room)
     {
         const int tw = (int) std::ceil (textWidthOf (t, juce::FontOptions (10.0f)));
@@ -4187,7 +4327,7 @@ juce::String TakeEditorPanel::warpLabelFor (double pct, int x0, int x1, juce::Re
     };
     const auto hitsFlag = [&] (juce::Rectangle<int> r)
     {
-        for (const auto& f : flags)
+        for (const auto& f : cropFlags)
             if (r.intersects (f))
                 return true;
         return false;
@@ -4338,12 +4478,52 @@ juce::String TakeEditorPanel::getTooltip()
 }
 
 //==============================================================================
+bool TakeEditorPanel::sendDirty() const
+{
+    // Anything Send to takes can bake: a crop, a fade or gain, a warp with a marker moved (AUTO-WARP, a
+    // drag, Warp to the Target BPM) or a hand-set grid. A loop alone is Export loop's job.
+    if (! opened || length <= 0)
+        return false;
+    ensureWarp();
+    return currentEdit().hasCrop() || take.edit.hasLevel() || WarpMarkers::movedCount (warpMarkers) > 0 || take.gridEdit.set;
+}
+
+juce::String TakeEditorPanel::sendHintText() const
+{
+    // The line under the waveform while nothing is framed: what Send to takes would bake, else the old nudge.
+    if (! sendDirty())
+        return "Move a handle first";
+    juce::StringArray what;
+    if (WarpMarkers::movedCount (warpMarkers) > 0)
+        what.add ("warp");
+    if (take.edit.hasLevel())
+        what.add ("level");
+    if (take.gridEdit.set)
+        what.add ("grid");
+    return what.isEmpty() ? juce::String ("Send to takes makes a new take") : "Send to takes bakes: " + what.joinIntoString (", ");
+}
+
+void TakeEditorPanel::sendToTakes()
+{
+    // One click commits whatever is pending. A pending warp is baked here (no hidden Apply warp step first);
+    // otherwise the crop, level and grid edit go as one render.
+    if (! opened || waiting || length <= 0 || peakError.isNotEmpty())
+        return;
+    ensureWarp();
+    if (WarpMarkers::movedCount (warpMarkers) > 0)
+    {
+        applyWarp();
+        return;
+    }
+    applyCrop();
+}
+
 void TakeEditorPanel::applyCrop()
 {
     if (! opened || waiting || length <= 0 || peakError.isNotEmpty())
         return;
     const auto edit = currentEdit();
-    if (! edit.hasCrop())
+    if (! sendDirty())
         return;
     // Fit to bars with no tempo set (no host tempo, nothing typed): no Apply, never a fit at 120.
     if (! TakeEditorMath::fitApplyAllowed (fitButton.getToggleState(), fitBpm))
@@ -4519,11 +4699,13 @@ void TakeEditorPanel::refreshTexts()
 
 void TakeEditorPanel::refreshButtons()
 {
+    refreshWarpRatio();
     autoWarpButton.setEnabled (opened && ! waiting && length > 0); // F1
     cutSpliceButton.setEnabled (opened && ! waiting && length > 0 && hasLoop()); // F2
     const bool crop = length > 0 && currentEdit().hasCrop();
     const bool loop = length > 0 && hasLoop();
-    applyButton.setEnabled (opened && ! waiting && crop && peakError.isEmpty() && TakeEditorMath::fitApplyAllowed (fitButton.getToggleState(), fitBpm));
+    // Send to takes follows the real dirty state (a crop, a pending warp, a grid or level edit), not the crop alone.
+    applyButton.setEnabled (opened && ! waiting && sendDirty() && peakError.isEmpty() && TakeEditorMath::fitApplyAllowed (fitButton.getToggleState(), fitBpm));
     {
         // D1a: Send to takes is solid pink while a region is framed (and it can be sent).
         const bool solid = applyButton.isEnabled() && loop; // framed = a loop region is set
@@ -4596,7 +4778,7 @@ void TakeEditorPanel::refreshButtons()
     if (! resultHeld)
     {
         resultLabel.setColour (juce::Label::textColourId, kDim);
-        resultLabel.setText (length > 0 && ! crop && ! loop && peakError.isEmpty() ? "Move a handle first" : "", juce::dontSendNotification);
+        resultLabel.setText (length > 0 && ! crop && ! loop && peakError.isEmpty() ? sendHintText() : juce::String(), juce::dontSendNotification);
         refreshClipTips();
         syncFooterLine();
     }
@@ -4615,6 +4797,14 @@ juce::String TakeEditorPanel::gridOffsetText() const
     if (ms == 0)
         return "0 ms";
     return juce::String (ms > 0 ? "+" : "") + juce::String (ms) + " ms";
+}
+
+juce::String TakeEditorPanel::warpKeepNote()
+{
+    // Apply warp renders only the S/E section (c97e894); this says so on the card, not only in the tooltip.
+    if (TakeEditorMath::teMutant (TakeEditorMath::mutWarpKeepNoteGone))
+        return {};
+    return "Audio outside S/E is dropped";
 }
 
 juce::String TakeEditorPanel::warpGestureHint()
@@ -4902,6 +5092,9 @@ void TakeEditorPanel::resized()
         barsLabel.setBounds (b.x + 204, b.y + 6, 40, 12); // F4b: one line (12 px), elided, full text as tooltip // the 40 px slack holds the bars readout
         cap (tempoField.getBounds(), "Target BPM", 60);
         lcd (tempoField.getBounds());
+        // HOST pill and the live ratio sit in the caption strip of the Target BPM box (the card is full to its edge).
+        hostPill.setBounds (b.x + 64, b.y - 11, 38, 11);
+        warpRatioLabel.setBounds (b.x + 106, b.y - 11, 78, 11);
     }
     lay (rowIn (cardFrames[1], 0), { { &warpButton, P (40, 8) }, { &warpHostButton, P (70, 4) }, { &warpSelLoopButton, P (76, 8) }, { &warpResetButton, P (72, 0) } });
     {
@@ -4937,8 +5130,8 @@ void TakeEditorPanel::resized()
         {
             boxes[i]->setTextBoxStyle (juce::Slider::TextBoxLeft, false, old ? 46 : bw[i] - 2 * StepperSlider::kButtonW, 24); // [- 16][value][+ 16]
             if (! old) // F4c: thin side borders so 2000 and +24.0 fit (the box rebuilds its label on setTextBoxStyle)
-                for (auto* c : boxes[i]->getChildren())
-                    if (auto* l = dynamic_cast<juce::Label*> (c))
+                for (auto* child : boxes[i]->getChildren())
+                    if (auto* l = dynamic_cast<juce::Label*> (child))
                         l->setBorderSize ({ 1, 1, 1, 1 });
         }
         lay (rowIn (cardFrames[2], 0), { { &fadeInBox, P (72, cg) }, { &fadeOutBox, P (72, cg) }, { &xfadeBox, P (72, 0) } });
@@ -5405,6 +5598,7 @@ void TakeEditorPanel::paint (juce::Graphics& g)
         }
         // R3 fix: lane cues sit right-aligned inside the lane, clear of the end marker tag,
         // on a dark backing so they read over markers; the text is never clipped.
+        lastCueBox = {};
         auto laneCue = [&] (const juce::String& text, juce::Colour colour, float alpha)
         {
             ++laneCuesDrawn;
@@ -5414,16 +5608,20 @@ void TakeEditorPanel::paint (juce::Graphics& g)
             const int tw = (int) std::ceil (ga.getBoundingBox (0, -1, true).getWidth()) + 2;
             // Gap round 2: right end of the crop/loop readout line under the waveform, so it
             // covers no marker and no ruler number (the left ruler end hid bar 1).
-            auto area = readoutLabel.getBounds().reduced (0, 1);
-            const int w = juce::jmin (area.getWidth(), tw + 8);
+            // Footer overdraw fix: the readout/result label keeps only the slice left of the cue
+            // (syncFooterLine), so the cue takes the slice of the whole footer text frame, never
+            // the label's own (already shortened) bounds.
+            auto area = (footerTextFrame.isEmpty() ? readoutLabel.getBounds() : footerTextFrame).reduced (0, 1);
+            const int w = juce::jmin (area.getWidth() / 2 + 40, tw + 8);
             const auto box = TakeEditorMath::teMutant (TakeEditorMath::mutCueOnLane)
                                  ? warpLane.reduced (0, 2).withTrimmedRight (16).removeFromRight (w)
                                  : area.removeFromRight (w);
+            lastCueBox = box;
             g.setColour (kBg.withAlpha (0.85f * alpha));
             g.fillRoundedRectangle (box.toFloat(), 3.0f);
             g.setColour (colour.withAlpha (alpha));
             g.setFont (font);
-            g.drawText (text, box.reduced (4, 0), juce::Justification::centredLeft, false);
+            g.drawText (text, box.reduced (4, 0), juce::Justification::centredLeft, true); // elided, never a hard cut
         };
         // Slice mode hides the warp markers and so their cues too (testSliceMutant 14 = the cue still draws).
         const bool cuesOn = ! sliceMode() || sliceMutant() == 14;
@@ -5554,6 +5752,14 @@ void TakeEditorPanel::paintLayoutFrame (juce::Graphics& g) const
     for (int i = 0; i < 4; ++i)
         card (cardFrames[i], names[i]);
     card (gridPadFrame, "GRID EDIT");
+    if (! cardFrames[1].isEmpty() && warpKeepNote().isNotEmpty())
+    {
+        // Right of the card title: what Apply warp leaves out (only S/E is rendered).
+        g.setColour (kDim);
+        g.setFont (juce::FontOptions (10.0f));
+        g.drawText (warpKeepNote(), cardFrames[1].reduced (8, 0).withTop (cardFrames[1].getY() + 4).withHeight (14).withTrimmedLeft (112),
+                    juce::Justification::centredRight);
+    }
     // Round C2: v5b LCD wells (dark inset, near-black edge) behind the value text.
     for (const auto& r : lcdRects)
     {

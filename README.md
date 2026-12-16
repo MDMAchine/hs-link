@@ -1,4 +1,8 @@
 <p align="center">
+  <img src="docs/images/header.svg" alt="HOT-Step LINK: DAW to HOT-Step, generate in place" width="900">
+</p>
+
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/link_logo_dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/link_logo_light.svg">
@@ -10,14 +14,21 @@
 
 A VST3 plugin and Standalone application that connects a DAW (or desktop session) to a running local [HOT-Step](https://github.com/scragnog/HOT-Step-CPP) server. You type a caption, pick a mode, and the plugin sends a generation request over HTTP. Audio generation happens entirely in HOT-Step; the plugin handles host sync, capture, take playback, and drag-out.
 
-**Status: v0.5.25 beta, pre-release.** Rounds R1 through R6 pass the console test suite. Ableton Live was tested by hand on 2026-10-07. Reaper and Bitwig have not been tested by hand; see [Unverified sections](#unverified) below. An unsigned Windows zip (VST3, CLAP, Standalone) is available; see [Install](#install). This release (0.5.25) also has a Mac zip (universal; auval, pluginval and clap-validator pass on the 0.5.25 build, see `docs/test_logs/2026-12-11_link_0525_cut.md`; not yet tested inside a DAW on a Mac); see [Install](#install). Mac users can also build from source with `tools/build_mac.sh`. The Windows build is unsigned; the Mac build is ad-hoc signed, not notarized. Known issues for this beta are listed in `KNOWN_ISSUES.md` in the download zip; see also [Known issues](#known-issues) below.
+**Status: v0.5.27 beta, pre-release.** Rounds R1 through R6 pass the console test suite. Ableton Live was tested by hand on 2026-10-07. Reaper on Windows has one community tester report (0.5.23, not reproduced by the desk); Bitwig and Samplitude are untested; see [Unverified sections](#unverified) below. An unsigned Windows zip (VST3, CLAP, Standalone) is available; see [Install](#install). There is no Mac zip for 0.5.27 yet (0.5.25 had one; auval, pluginval and clap-validator passed on that build, see `docs/test_logs/2026-12-11_link_0525_cut.md`). Mac users can build from source with `tools/build_mac.sh`. The Windows build is unsigned; the Mac build is ad-hoc signed, not notarized. Known issues for this beta are listed in `KNOWN_ISSUES.md` in the download zip; see also [Known issues](#known-issues) below.
 
-**What is new in 0.5.25:**
-- SETTINGS: a Show / Hide button beside the DAW key field. It changes the display only (the key is masked again whenever SETTINGS opens or closes and when the take editor opens).
-- Missing HeartMuLa model weights now give a plain message ("HeartMuLa is not installed on the server (model weights missing)...") followed by "Server said:" and the server's own text on one line. The match strings are inferred; the server's real text for this case has not been captured.
-- Other server errors are put on one line and cut to 120 characters on the job line; hover the job line to read up to 4000 characters.
-- The server URL, DAW key, Caption and Lyrics fields draw their first text in the theme colour instead of white.
-- Full list: CHANGELOG.md, v0.5.25.
+**What is new in 0.5.27:**
+- Stems: a `stems` mode in the Mode box (ACE-Step only) with a Keep / Remove switch and a tick list of the stems the server reports; each stem that comes back lands as its own take, named by the stem. Tested against a stub server only; not tried by hand.
+- Take list: each take shows which backend made it as a small pill beside its name.
+- A loaded WAV that carries an acid tempo tag (30 to 300) uses it as the source tempo.
+- Take editor: Cut / Splice and the warp render now keep the take's In and Out fades; the WARP & QUANTIZE card says audio outside S/E is dropped.
+- Full list: CHANGELOG.md, v0.5.27.
+
+**What was new in 0.5.26:**
+- Take editor: an A/B button (also Ctrl+B) compares your edit against the untouched take, level matched; a SLICE mode puts slice markers on the take and exports one file per slice; derived takes no longer copy the source take's warp markers.
+- Take list: sort box, Starred only toggle and keyboard browse.
+- Prompt card: Bars, Avoid and a History menu; the job line shows the percent done and the time left.
+- MIDI picker: a note view of what the current settings would write.
+- The temp folders the plugin makes now use the public name HOT-STEP_LINK; folders made by older builds are not cleaned up by this one.
 
 **What was new in 0.5.24:**
 - Take editor redesign (v5b layout): hero waveform with a seconds ruler, GRID EDIT panel beside the waveform, four framed cards (TIMING & GRID, WARP & QUANTIZE, FADES & LEVEL, REGION & SPLICE), and a footer row with Send to takes.
@@ -34,7 +45,7 @@ A VST3 plugin and Standalone application that connects a DAW (or desktop session
 
 ## Screenshots (0.5.24)
 
-Taken on 0.5.24. 0.5.25 adds a Show / Hide button beside the DAW key field in SETTINGS; there are no 0.5.25 screenshots yet.
+Taken on 0.5.24. There are no 0.5.27 screenshots yet.
 
 Take editor with a loop selected, the GRID EDIT panel and the edit cards:
 
@@ -46,7 +57,7 @@ Generate view with the Settings panel open (server URL, DAW key, mode, backend):
 
 ## Beta install
 
-HOT-STEP LINK 0.5.25 beta is a VST3/CLAP plugin and Standalone app that sends generation requests to a running local HOT-Step server and brings the takes back into your DAW. It makes no audio by itself: HOT-Step must be running and reachable (default `http://127.0.0.1:3001`).
+HOT-STEP LINK 0.5.27 beta is a VST3/CLAP plugin and Standalone app that sends generation requests to a running local HOT-Step server and brings the takes back into your DAW. It makes no audio by itself: HOT-Step must be running and reachable (default `http://127.0.0.1:3001`).
 
 1. Install the Microsoft Visual C++ 2015-2022 x64 runtime if you do not have it: https://aka.ms/vs/17/release/vc_redist.x64.exe
 2. Copy the `HOT-STEP LINK.vst3` folder to `C:\Program Files\Common Files\VST3\`.
@@ -54,7 +65,7 @@ HOT-STEP LINK 0.5.25 beta is a VST3/CLAP plugin and Standalone app that sends ge
 4. Optional: run `HOT-STEP LINK.exe` (Standalone) from anywhere.
 5. Rescan plugins in your host.
 
-The build is unsigned, so Windows SmartScreen may warn on first run. Known issues for this beta are in `KNOWN_ISSUES.md` in the download zip; the user guide is `Manual/HOT-STEP_LINK_User_Manual_v0.5.25.md` in the zip (`docs/MANUAL.md` in the repo).
+The build is unsigned, so Windows SmartScreen may warn on first run. Known issues for this beta are in `KNOWN_ISSUES.md` in the download zip; the user guide is `Manual/HOT-STEP_LINK_User_Manual_v0.5.27.md` in the zip (`docs/MANUAL.md` in the repo).
 
 Reporting bugs: send your host name and version, the HOT-Step backend you used, the steps to reproduce, and the text of any error or status line. Screenshots help. For crashes, include the crash dump or host log if one was written.
 
@@ -115,7 +126,7 @@ Or after a manual build:
 build\HSLINK_Tests_artefacts\Release\HSLINK_Tests.exe
 ```
 
-The test binary covers host sync, capture ring, DawWorker offline detection, audition level-match and resampling, and stable take naming. See [docs/DEVELOPING.md](docs/DEVELOPING.md) for the teeth flags.
+The test binary covers host sync, capture ring, DawWorker offline detection, audition level-match and resampling, stable take naming, and much more (stems, the take editor and warp, MIDI export, prompt history, the backend switch, settings files). See [docs/DEVELOPING.md](docs/DEVELOPING.md) for the teeth flags.
 
 ---
 
@@ -123,14 +134,14 @@ The test binary covers host sync, capture ring, DawWorker offline detection, aud
 
 Windows x64 and macOS (universal Apple Silicon and Intel, macOS 11 or newer). Install by hand from the zip for your platform.
 
-**Mac:** 0.5.25 has a Mac zip, `MDMAchine_HOT-STEP_LINK_<version>_beta_mac.zip` (AU, VST3, CLAP, Standalone; ad-hoc signed but not notarized; auval, pluginval and clap-validator pass, not yet tested inside a DAW on a Mac). See `docs/mac/QUICKSTART_MAC.md` for where the bundles go and how to clear the quarantine flag. You can also build it from source with `tools/build_mac.sh` (output staged in `dist/`).
+**Mac:** `MDMAchine_HOT-STEP_LINK_0.5.27_beta_mac.zip` holds AU, VST3, CLAP and Standalone, each a universal binary (Apple Silicon and Intel, macOS 11 or newer). It is ad-hoc signed but not notarized, and has not been tested inside a DAW on a Mac. See `docs/mac/QUICKSTART_MAC.md` for where the bundles go and how to clear the quarantine flag. You can also build it from source with `tools/build_mac.sh` (output staged in `dist/`).
 
 Download: the [Releases page](https://github.com/MDMAchine/hs-link/releases) of the public repo (`MDMAchine_HOT-STEP_LINK_<version>_beta_win.zip`; sha256 in the release notes)
 
 Before you start, you need:
 
 - HOT-Step v1.4.2 or newer, running on this machine or on your LAN. v1.4.2 is the first release with the `/api/v1/daw` API this plugin talks to. The plugin does not generate audio itself; it sends requests to HOT-Step.
-- At least one HOT-Step backend set up: ACE-Step, SA3 (Stable Audio 3) or YuE2. The plugin offers whichever backends the server reports.
+- At least one HOT-Step backend set up: ACE-Step, SA3 (Stable Audio 3), YuE2, MiniMax-M3 or HeartMuLa. The plugin offers whichever backends the server reports.
 - HOT-Step with the DAW facade enabled: `http://127.0.0.1:3001/api/v1/daw/status` should return `{ "api": 1 }`.
 
 ### Manual install from the zip
@@ -183,7 +194,7 @@ On Linux and macOS, build from source and copy the `HOT-STEP LINK.vst3` bundle t
 2. Load the HOT-STEP LINK plugin on any track (or launch the Standalone).
 3. The server URL defaults to `http://127.0.0.1:3001`. If HOT-Step is running, the status bar turns green within a few seconds.
 4. Type a caption describing what you want.
-5. Select a mode: `text2music`, `repaint`, or `lego`.
+5. Select a mode: `text2music`, `repaint`, `lego` or `stems` (`stems` is ACE-Step only).
 6. Set the backend and duration, then click Generate.
 7. Takes appear in the grid as they complete. Click a take to audition it, then drag it to your timeline or click Export WAV.
 
@@ -218,6 +229,13 @@ The key is stored per user in your application data folder (`HOT-Step/LINK.setti
 
 ---
 
+## Website and support
+
+- Website: <https://mdmachine.audio>
+- Support and bug reports: <support@mdmachine.audio>. Please include the plugin version (0.5.27), your host (or Standalone), your OS, and the steps that led to the problem.
+
+---
+
 ## License
 
 AGPLv3. See [LICENSE](LICENSE).
@@ -236,7 +254,7 @@ The plugin communicates with HOT-Step over HTTP only. No HOT-Step source or bina
 
 The following items have not been verified in a real DAW:
 
-- **Reaper and Bitwig have not been tested by hand.** Ableton Live was tested by hand on 2026-10-07. Basic host operations in Reaper and Bitwig (scan and load, state save and restore, host transport sync, drag to the timeline) are untested.
+- **Bitwig and Samplitude have not been tested by hand; Reaper on Windows has one community report.** Ableton Live was tested by hand on 2026-10-07. A community tester reported Reaper on Windows working (0.5.23, sa3 only, 2026-11-14, relayed by the manager); the desk has not reproduced it. Basic host operations in Bitwig and Samplitude (scan and load, state save and restore, host transport sync, drag to the timeline) are untested.
 - Drag to timeline in hosts other than the mock (R6 uses `performExternalDragDropOfFiles`; not tested in Reaper, Live, or Bitwig).
 - Sandboxed hosts (Logic Pro entitlement requirements, Bitwig sandbox). Network calls from inside a sandbox may be blocked.
 - The level-match audition on macOS (WinINet timeout behavior is Windows-specific; the macOS NSURLSession path differs but has not been tested).

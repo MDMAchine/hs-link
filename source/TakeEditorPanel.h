@@ -252,6 +252,10 @@ namespace TakeEditorMath
     juce::String fitFieldText (double bpm);
     juce::String fitBarsText (juce::int64 regionFrames, double sampleRate, double bpm);
     bool fitApplyAllowed (bool fitOn, double bpm);
+    // The warp preview ratio, Target BPM / Grid BPM: 0 when either is not a usable tempo.
+    // warpRatioText: "ratio 0.892" (3 places), empty for a ratio of 0.
+    double warpPreviewRatio (double targetBpm, double gridBpm);
+    juce::String warpRatioText (double ratio);
     // Stretch to fit: the tempo the made take counts as when its region is taken as the
     // whole bars the render reported, fitBpm * (regionLen - leftover) / regionLen with
     // the leftover in frames. A stretch from it to fitBpm makes the take exactly that
@@ -388,7 +392,7 @@ namespace TakeEditorMath
                   mutZeroMoveHidden, mutExportLoopOnly, mutWarpNoFallback, mutWarpNoTip,
                   mutWarpNoNear100Skip, mutWarpNoFlagClear, mutNoBpmDrag, mutWarpLabelsUnderDim,
                   mutFitTypedFollowsHost, mutFitNoClipTip, mutRulerShift8,
-                  mutDblClickResets, mutBarLabel20 }; // mutDblClickResets = a double-click on a marker resets it (old behaviour); mutBarLabel20 = bar labels thin at 20 px, not kMinBarLabelPx // mutRulerShift8 = bar ticks drawn 8 px right of their frame // jobA: typed tempo ignored at open; fit readout clip tooltip dropped
+                  mutDblClickResets, mutBarLabel20, mutWarpKeepNoteGone }; // mutDblClickResets = a double-click on a marker resets it (old behaviour); mutBarLabel20 = bar labels thin at 20 px, not kMinBarLabelPx // mutRulerShift8 = bar ticks drawn 8 px right of their frame // jobA: typed tempo ignored at open; fit readout clip tooltip dropped
     // F4e: mutWarpNoNear100Skip = a region within 0.5 % of 100 still gets a label; mutWarpNoFlagClear = a label may sit under the S / E flag.
     // F4d: mutWarpNoFallback = a speed label too wide with its percent sign is dropped (no bare number);
     // mutWarpNoTip = hovering a warped region gives the plain waveform hint, not its full percent.
@@ -484,6 +488,7 @@ public:
         double warpTagBpm = 0.0;
         std::string slicesText;   // slicing: the stored slice markers (SliceMarkers::encode), empty = none
         double takeBpm = 0.0;    // the take's measured or estimated tempo, 0 = none: Fit to bars opens on it
+        double fileBpm = 0.0;    // the tempo the take is known by from outside (file name or the asked generator tempo), 0 = none
         TempoMeasure::Result tempo; // F1: the take's measurement (onsets, level), level none = not measured
     };
 
@@ -543,7 +548,8 @@ public:
     static std::atomic<bool> testAutoOpenIgnoresMode, testAutoOpenNoGate, testAutoOpenOverStored; // teeth AO_IGNORES_MODE, AO_NO_GATE, AO_OVER_STORED
     bool autoWarpEnabledForTest() const { return autoWarpButton.isEnabled(); }
 #endif
-    struct AutoWarpInfo { double bpm = 0.0, downbeatSec = 0.0, hostBpm = 0.0, confidence = 0.0; int level = 0, beats = 0, markers = 0; };
+    struct AutoWarpInfo { double bpm = 0.0, downbeatSec = 0.0, hostBpm = 0.0, confidence = 0.0; int level = 0, beats = 0, markers = 0;
+                          double fileBpm = 0.0, measuredBpm = 0.0; bool anchored = false; }; // anchored: the file tempo, not the measurement, is the grid
 #if defined (HSLINK_TEST_HOOKS)
     const AutoWarpInfo& lastAutoWarpForTest() const { return lastAutoWarp; }
 #endif
@@ -630,6 +636,11 @@ public:
     // B4. onWarpHostBpm: the real host tempo for Warp to host, 0 when there is no host
     // (Standalone, or the host gives no tempo). Never the manual tempo. Not set = no host.
     std::function<double()> onWarpHostBpm;
+    // The HOST pill beside Target BPM (card link-take-editor-host-bpm-1215-r2). On = Target BPM follows
+    // onWarpHostBpm live; off = the typed tempo. onGetHostFollow reads the saved state at open() (not set =
+    // on), onSetHostFollow saves a change into the plugin state.
+    std::function<bool()> onGetHostFollow;
+    std::function<void (bool)> onSetHostFollow;
     std::function<bool (const juce::String& takeName, double fromBpm, double toBpm)> onStretch;
     // Audition (Play, Stop, Loop in the zoom row): play, stop, setLoop and getState of
     // the processor's EditorAudition. Play sends the loop region in frames of the file
@@ -728,7 +739,7 @@ public:
     void dragToFrameForTest (juce::int64 frame) { moveHandleTo (frame); }
     void endDragForTest() { endDrag(); }
     TakeEditorMath::Handle handleAtForTest (juce::Point<int> p) const { return handleAt (p); }
-    void clickApplyForTest() { applyCrop(); }
+    void clickApplyForTest() { sendToTakes(); }
     void clickResetForTest() { resetCrop(); }
     bool applyEnabledForTest() const { return applyButton.isEnabled(); }
 #endif
@@ -845,6 +856,12 @@ public:
     bool getFitBarsForTest() const { return fitButton.getToggleState(); }
     void setFitBpmForTest (const juce::String& typed) { tempoField.setText (typed, juce::dontSendNotification); tempoTyped(); }
     double getFitBpmForTest() const { return fitBpm; }
+    bool hostPillOnForTest() const { return hostPill.getToggleState(); }
+    bool hostPillEnabledForTest() const { return hostPill.isEnabled(); }
+    void clickHostPillForTest() { hostPillClicked(); }
+    double warpRatioForTest() const { return warpPreviewRatio(); }
+    juce::String warpRatioTextForTest() const { return warpRatioLabel.getText(); }
+    juce::Rectangle<int> hostPillBoundsForTest() const { return hostPill.getBounds(); }
 #endif
     // The Fit to bars tempo only when the user typed it, else 0 (the host default is not one).
     double userFitBpm() const { return tempoByUser ? userBpm : 0.0; }
@@ -966,6 +983,7 @@ public:
     juce::String gridOffsetTextForTest() const { return gridOffsetLabel.getText(); }
     juce::String warpInfoTextForTest() const { return warpInfoLabel.getText(); }
     static juce::String warpGestureHintForTest() { return warpGestureHint(); }
+    static juce::String warpKeepNoteForTest() { return warpKeepNote(); } // the caption on the WARP & QUANTIZE card (mutWarpKeepNoteGone drops it)
     bool readouts2FitForTest() const;
 #endif
     // R4 undo and redo. One snapshot (crop, loop, take grid, warp markers) is pushed per
@@ -1002,6 +1020,9 @@ public:
     int warpFlagsDrawnForTest() const { return warpFlagsDrawn; }
     int warpLinesDrawnForTest() const { return warpLinesDrawn; }
     int laneCuesDrawnForTest() const { return laneCuesDrawn; }
+    juce::Rectangle<int> lastCueBoxForTest() const { return lastCueBox; } // the footer-line cue box of the last paint (empty = no cue)
+    juce::Rectangle<int> resultBoundsForTest() const { return resultLabel.getBounds(); }
+    juce::Rectangle<int> readoutBoundsForTest() const { return readoutLabel.getBounds(); }
     int readoutWidthForTest() const { return readoutLabel.getWidth(); }
     void setWarpHostNoteForTest (const juce::String& t) { warpHostNote = t; syncFooterLine(); repaint(); }
     void setSliceModeForTest (bool on) { sliceButton.setToggleState (on, juce::dontSendNotification); sliceModeChanged(); }
@@ -1134,6 +1155,9 @@ private:
 #endif
     TakeEdit::EditOptions askedOptions;
     void applyCrop();
+    void sendToTakes();            // the Send to takes button: bakes a pending warp, else applyCrop
+    bool sendDirty() const;        // something Send to takes can bake
+    juce::String sendHintText() const;
     void resetCrop();
     // Slice 3
     bool gridIsUsable() const { return TakeEditorMath::gridUsable (take.grid, sampleRate); }
@@ -1182,6 +1206,7 @@ private:
     mutable std::vector<WarpMarkers::Marker> warpMarkers;
     mutable bool warpBuilt = false;
     mutable int laneCuesDrawn = 0;
+    mutable juce::Rectangle<int> lastCueBox; // the last footer-line cue box painted (test audit)
     mutable int warpFlagsDrawn = 0, warpLinesDrawn = 0; // set by the last paint (test hook: warpDrawnForTest)
     bool markersEdited = false; // a marker added or removed by hand since the auto placement
     int warpDrag = -1;              // marker index in the drag, -1 = none
@@ -1383,6 +1408,7 @@ private:
     juce::String gridOffsetText() const;
     juce::String warpInfoText() const;
     static juce::String warpGestureHint();
+    static juce::String warpKeepNote(); // what Apply warp leaves out, drawn on the WARP & QUANTIZE card header
     void refreshReadouts2();
     juce::Label tempoUnit, gridResLabel; // gap round 1: "BPM" after the Fit to bars tempo, "Res" before the grid resolution box
     juce::Label quantizeToLabel, quantizeStrengthLabel; // the quantize row words, as gridLabel
@@ -1396,6 +1422,18 @@ private:
     juce::TextButton cutSpliceButton { "Cut / Splice" };                             // #72
     double hostBpmShown = -2.0;
     void refreshHostBpm();
+    // HOST pill beside Target BPM, and the live warp ratio (Target BPM / Grid BPM) next to it.
+    juce::TextButton hostPill { "HOST" };
+    juce::Label warpRatioLabel;
+    bool hostFollow = true; // the saved choice; follows only while the host gives a tempo
+    double hostTempoNow() const;          // the real host tempo inside 30..300, 0 = none
+    bool hostFollowing() const { return hostFollow && hostTempoNow() > 0.0; }
+    void setHostFollow (bool on);
+    void followHostNow();                 // Target BPM := the host tempo while following
+    void hostPillClicked();
+    void refreshHostPill();
+    void refreshWarpRatio();
+    double warpPreviewRatio() const;
     void refreshRegionLabels();
     void syncFooterLine(); // resultLabel replaces readoutLabel while it shows
     void paintGridLcd (juce::Graphics& g) const;

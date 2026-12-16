@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.22)
 set(PLUGIN_TARGET "HOTSTEP_LINK")
 set(PLUGIN_CODE   "Hslk")
 
-project(${PLUGIN_TARGET} VERSION 0.5.25)
+project(${PLUGIN_TARGET} VERSION 0.5.27)
 # project(VERSION) is the single version source: juce_add_plugin inherits it as JucePlugin_VersionString;
 # the console test app gets the same define below.
 set(CMAKE_CXX_STANDARD 17)
@@ -33,7 +33,11 @@ set(_hslink_stub_default "${CMAKE_CURRENT_SOURCE_DIR}/../HOT-Step-CPP/server/scr
 # First existing wins: a HOT-Step-CPP checkout one, two or three levels above this repo, then
 # env HOTSTEP_CPP_DIR. If none exists the default stays the first path and the live tests
 # print SKIPPED and exit 77 (never a pass).
+# The stub in this repo comes first: it is a superset of the HOT-Step-CPP one (it adds the
+# trunc, slow, badid and slowsubmit caption modes), and the HOT-Step-CPP copy alone fails
+# 7 checks of the takes group (3 T-D, 4 Y1-E) that need those modes (card link-stub-download-cluster-1214).
 set(_hslink_stub_candidates
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stub/daw-contract-stub.mjs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../HOT-Step-CPP/server/scripts/daw-contract-stub.mjs"
@@ -47,6 +51,12 @@ endforeach()
 set(HSLINK_STUB_DEFAULT "${_hslink_stub_default}" CACHE FILEPATH "Default daw-contract-stub.mjs for live tests (HOT-Step-CPP checkout one to three levels above this repo, or env HOTSTEP_CPP_DIR)")
 # A cached path from an older configure that no longer exists must not keep the tests skipping.
 if(NOT EXISTS "${HSLINK_STUB_DEFAULT}" AND EXISTS "${_hslink_stub_default}")
+    set(HSLINK_STUB_DEFAULT "${_hslink_stub_default}" CACHE FILEPATH "Default daw-contract-stub.mjs for live tests" FORCE)
+endif()
+# A build folder configured before the repo stub was preferred caches the HOT-Step-CPP copy: move it over.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/stub/daw-contract-stub.mjs"
+   AND HSLINK_STUB_DEFAULT MATCHES "HOT-Step-CPP/server/scripts/daw-contract-stub\\.mjs$")
+    get_filename_component(_hslink_stub_default "${CMAKE_CURRENT_SOURCE_DIR}/tests/stub/daw-contract-stub.mjs" ABSOLUTE)
     set(HSLINK_STUB_DEFAULT "${_hslink_stub_default}" CACHE FILEPATH "Default daw-contract-stub.mjs for live tests" FORCE)
 endif()
 if(EXISTS "${JUCE_DIR}/CMakeLists.txt")
@@ -111,6 +121,14 @@ target_link_libraries(${PLUGIN_TARGET} PRIVATE
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags
     juce::juce_recommended_warning_flags)
 
+# Standalone app only: our own app class (source/StandaloneApp.cpp) so a test launch can keep the
+# app's settings file in a scratch folder (HSLINK_STANDALONE_SETTINGS_DIR, see source/StandaloneSettings.h).
+# The flag makes JUCE skip its stock app class; the VST3, CLAP and AU targets are unchanged.
+if(TARGET ${PLUGIN_TARGET}_Standalone)
+    target_sources(${PLUGIN_TARGET}_Standalone PRIVATE source/StandaloneApp.cpp source/StandaloneSettings.h)
+    target_compile_definitions(${PLUGIN_TARGET}_Standalone PRIVATE JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP=1)
+endif()
+
 # Console tests: host sync (R1b) and capture ring + WAV writer (R2a).
 # -DHSLINK_TEETH=BAD_SYNC, NO_RESAMPLE, NO_GAIN, NO_AUD_RESAMPLE, BAD_PPQ, NO_XFADE, NO_LOOP_END, NO_REGION, NO_SOURCE_GATE, KEY_IN_STATE, NO_MODEL, NO_SEED_KEY, NO_PEAKS, NO_LYRICS, NO_CAPTION_STATE, NO_POLL_GATE, BAD_PACK, NO_AB, NO_SANITIZE, NO_ROLE, EA_BYPASS_CUT, EA_FLAG_FIRST, EA_BYPASS_PUBLISH, NO_TEMPO_GATE, MIDI_SINGLE_TEMPO, URL_LEAK, URL_TYPED_SAVE, NO_PHASE, EA_NO_TRY, MIDI_CLEAN_FRESH, TAG_BPMKNOWN or PRESETS
 # builds a deliberately broken copy.
@@ -152,6 +170,45 @@ if(HSLINK_TEETH)
     target_compile_definitions(HSLINK_MidiChordTest PRIVATE HSLINK_TEETH_${HSLINK_TEETH}=1)
 endif()
 target_link_libraries(HSLINK_MidiChordTest PRIVATE juce::juce_audio_basics juce::juce_audio_formats juce::juce_recommended_config_flags)
+
+# Console test for the pure helpers in ChordExport.h (names, tables, key signature, key detection, scale
+# membership, voicing, fft). Teeth: -DHSLINK_CHORDHELPERS_SRC=<dir holding a mutated ChordExport.h and
+# MidiExport.h>; that directory is searched before source/, so each mutant must make a check FAIL.
+juce_add_console_app(HSLINK_ChordHelpersTest PRODUCT_NAME "HSLINK_ChordHelpersTest")
+target_sources(HSLINK_ChordHelpersTest PRIVATE tests/ChordHelpersTest.cpp)
+if(HSLINK_CHORDHELPERS_SRC)
+    target_include_directories(HSLINK_ChordHelpersTest BEFORE PRIVATE ${HSLINK_CHORDHELPERS_SRC})
+endif()
+target_include_directories(HSLINK_ChordHelpersTest PRIVATE source)
+target_compile_definitions(HSLINK_ChordHelpersTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX=1 WIN32_LEAN_AND_MEAN=1)
+target_link_libraries(HSLINK_ChordHelpersTest PRIVATE juce::juce_audio_basics juce::juce_audio_formats juce::juce_recommended_config_flags)
+
+# Console test for WarpMarkers::warpedCropRange (which part of the warped render a cropped Apply-warp export
+# keeps). Teeth: -DHSLINK_WARPCROP_SRC=<dir holding a mutated WarpMarkers.h>; that directory is searched
+# before source/, so each mutant must make a check FAIL.
+juce_add_console_app(HSLINK_WarpCropTest PRODUCT_NAME "HSLINK_WarpCropTest")
+target_sources(HSLINK_WarpCropTest PRIVATE tests/WarpCropTest.cpp)
+if(HSLINK_WARPCROP_SRC)
+    target_include_directories(HSLINK_WarpCropTest BEFORE PRIVATE ${HSLINK_WARPCROP_SRC})
+endif()
+target_include_directories(HSLINK_WarpCropTest PRIVATE source)
+target_compile_definitions(HSLINK_WarpCropTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX=1 WIN32_LEAN_AND_MEAN=1)
+target_link_libraries(HSLINK_WarpCropTest PRIVATE juce::juce_audio_basics juce::juce_recommended_config_flags)
+
+# Console test for TempoMeasure (analyse / onsets / levelName) on synthetic click and kick tracks. Teeth:
+# -DHSLINK_TEMPO_SRC=<dir holding a mutated TempoMeasure.cpp and TempoMeasure.h>; that directory supplies
+# the source file and is searched before source/, so each mutant must make a check FAIL.
+juce_add_console_app(HSLINK_TempoMeasureTest PRODUCT_NAME "HSLINK_TempoMeasureTest")
+target_sources(HSLINK_TempoMeasureTest PRIVATE tests/TempoMeasureTest.cpp)
+if(HSLINK_TEMPO_SRC)
+    target_sources(HSLINK_TempoMeasureTest PRIVATE ${HSLINK_TEMPO_SRC}/TempoMeasure.cpp)
+    target_include_directories(HSLINK_TempoMeasureTest BEFORE PRIVATE ${HSLINK_TEMPO_SRC})
+else()
+    target_sources(HSLINK_TempoMeasureTest PRIVATE source/TempoMeasure.cpp)
+endif()
+target_include_directories(HSLINK_TempoMeasureTest PRIVATE source)
+target_compile_definitions(HSLINK_TempoMeasureTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX=1 WIN32_LEAN_AND_MEAN=1)
+target_link_libraries(HSLINK_TempoMeasureTest PRIVATE juce::juce_audio_basics juce::juce_recommended_config_flags)
 
 # Console test for the melody export (M2) and the shared hits/melody origin (G1).
 # HSLINK_MELODY_OLD_API=1 on this target builds against the pre-origin notes API (teeth).

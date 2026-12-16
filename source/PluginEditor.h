@@ -148,6 +148,9 @@ public:
     // The take length in the waveform's lower right corner (TakeGrid::lengthTextOf).
     void setLengthText (const juce::String& t) { if (t != lengthText) { lengthText = t; repaint(); } }
     const juce::String& getLengthText() const { return lengthText; }
+    // The generator pill in the cell head (TakeGrid::generatorLabelOf), empty = none.
+    void setGeneratorLabel (const juce::String& t) { if (t != generator) { generator = t; repaint(); } }
+    const juce::String& getGeneratorLabel() const { return generator; }
     // true when the length plate is drawn: inside the waveform, its text not cut, and
     // clear of the tempo plate. plateOut/tempoOut: where they are ({} = not drawn).
 #if defined (HSLINK_TEST_HOOKS)
@@ -227,6 +230,7 @@ private:
     TakeGrid::TempoTag tempoTag, fitTag;
     int fitScore = -1; // fitMinScore, drives the FIT bar
     juce::String lengthText;
+    juce::String generator;
     juce::Rectangle<int> waveArea() const;       // the waveform rectangle paint() draws in
     bool hasChipRow() const;                     // a bpm or length chip is shown
     juce::Rectangle<int> chipRow() const;        // the chip row under the waveform ({} = none)
@@ -609,10 +613,10 @@ MidiPreview buildMidiPreview (const MidiBuildResult& built, int mutant = 0);
 juce::StringArray buildMidiFilesForDrag (const MidiBuildInputs& in, const juce::File& destDir);
 // A fresh unique folder under the system temp dir for drag-out MIDI files (created).
 juce::File midiDragTempDir();
-// The root midiDragTempDir() makes its folders in (temp/HOTSTEP_LINK_midi).
+// The root midiDragTempDir() makes its folders in (temp/HOT-STEP_LINK_midi).
 juce::File midiDragTempRoot();
 // Removes everything inside root (the root itself stays). Refuses (returns -1) unless
-// root is named HOTSTEP_LINK_midi; never touches anything outside root. Returns the
+// root is named HOT-STEP_LINK_midi; never touches anything outside root. Returns the
 // number of children it could not remove.
 int clearMidiDragTempRoot (const juce::File& root, juce::RelativeTime minAge = juce::RelativeTime::hours (1.0),
                            juce::Time now = juce::Time());
@@ -746,6 +750,19 @@ public:
     void applyBackendRefLockForTest() { applyBackendRefLock(); }
     void setServerModelsForTest (bool nonTurbo, bool base) { lastNonTurbo = nonTurbo; lastBase = base; applyBackendRefLock(); }
     bool modeItemEnabledForTest (int id) const { return modeBox.isItemEnabled (id); }
+    // Stems editor (slice 2)
+    juce::String generateTooltipForTest() { return generateButton.getTooltip(); }
+    void setServerOnlineForTest (bool on) { lastServerOnline = on; refreshJob(); }
+    juce::String stemsNoteTextForTest() const { return stemsGateNote.isVisible() ? stemsGateNote.getText() : juce::String(); }
+    int stemTickCountForTest() const { return stemTicks.size(); }
+    juce::Rectangle<int> stemTickBoundsForTest (int i) const { return stemTicks[i] != nullptr ? stemTicks[i]->getBounds() : juce::Rectangle<int>(); }
+    juce::String stemTickTextForTest (int i) const { return stemTicks[i] != nullptr ? stemTicks[i]->getButtonText() : juce::String(); }
+    juce::Rectangle<int> stemTickBlockBoundsForTest() const { return stemsCaption.getBounds().getUnion (stemsGateNote.getBounds()); }
+    bool stemsBlockVisibleForTest() const { return stemsCaption.isVisible(); }
+    void setEngineStemsForTest (const juce::StringArray& n) { lastStemNames = n; rebuildStemsUi(); }
+    void tickStemForTest (int i, bool on) { if (auto* t = stemTicks[i]) t->setToggleState (on, juce::sendNotification); }
+    void setStemsRemoveForTest (bool remove) { (remove ? stemsRemoveButton : stemsKeepButton).setToggleState (true, juce::sendNotification); }
+    juce::Rectangle<int> stemsNoteBoundsForTest() const { return stemsGateNote.getBounds(); }
     juce::TextEditor& strengthEditorForTest() { return strengthEditor; }
     const juce::Label& refLockNoteForTest() const { return refLockNote; }
 #endif
@@ -1224,6 +1241,21 @@ private:
     bool refHintSeen = false;         // LINK.settings "refHintSeen"; written by a click on the hint or the first capture
     void dismissRefHint();
     juce::ComboBox modeBox; // UI-only for now (not automatable), wired to jobs in R4
+    // Keep/remove stems (design note KEEP_REMOVE_STEMS_NOTE_1214, slice 2). SETTINGS popover, under the
+    // mode row, only while the mode box reads "stems". The tick list mirrors the names the engine reports
+    // in the status (DawStatus::stemNames); nothing is hard coded.
+    juce::Label stemsCaption { {}, "Stems" };
+    juce::ToggleButton stemsKeepButton { "Keep" }, stemsRemoveButton { "Remove" };
+    juce::OwnedArray<juce::ToggleButton> stemTicks;
+    juce::Label stemsGateNote;
+    juce::StringArray lastStemNames;
+    int lastStemsBlockH = 0;
+    static constexpr int kStemRowH = 22, kStemCols = 3;
+    bool stemsModeOn() const { return modeBox.getText() == "stems"; }
+    int stemsBlockHeight() const;     // 0 outside mode stems
+    int stemCols() const;             // 3 columns while every name fits one, else 2, else 1 (the server lists up to 12, backing_vocals is wide)
+    juce::String stemsIssue() const;  // why Generate is off in mode stems; empty = ready or not mode stems
+    void rebuildStemsUi();            // ticks from lastStemNames, toggle and ticks from the processor, note, layout
     OfflineOverlay overlay;
     int vblankTick = 0;
     int headerAnimFrame = 0; // header bar animation phase, 20 fps from the VBlank tick

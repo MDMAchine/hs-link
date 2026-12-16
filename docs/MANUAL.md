@@ -1,6 +1,6 @@
 # HOT-STEP LINK user manual
 
-Version 0.5.25 beta. This manual covers the plugin (VST3 and CLAP, which behave the same) and the Standalone application together; differences between the two are called out in each section.
+Version 0.5.27 beta. This manual covers the plugin (VST3 and CLAP, which behave the same) and the Standalone application together; differences between the two are called out in each section.
 
 ---
 
@@ -12,7 +12,7 @@ HOT-STEP LINK sends generation requests to a local HOT-Step server and plays bac
 
 The main window of the Standalone (v0.5.24) with no HOT-Step server running (the pill reads Offline) and the SETTINGS panel open. From left to right: the SOURCE, HOST SYNC, UNDERSTAND and INPUT cards; the GENERATE plate with its five backend cards; the PREVIEW and audition row; the TAKES and QUEUE column; and the COLLECTION chip bar along the bottom. The take list, take editor, audition and export work without a server. The Server URL in this picture is a test value; the default is `http://127.0.0.1:3001`.
 
-Some features in this manual are marked "next build". They are in the source after 0.5.24 and are not in the 0.5.24 binaries; see [CHANGELOG.md](../CHANGELOG.md) and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+This manual describes version 0.5.27. The screenshots were taken on 0.5.24 and have not been retaken; see [CHANGELOG.md](../CHANGELOG.md) and [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for what changed since.
 
 ---
 
@@ -41,6 +41,8 @@ Click SETTINGS in the header to open the settings panel. It holds the Server URL
 ![Settings panel open](images/LINK_0.5.24_generate_settings.png)
 
 The Server URL field sets the HOT-Step address. The default is `http://127.0.0.1:3001`. Change it if HOT-Step is on a different machine or port.
+
+**Remote server, no key set.** When the Server URL points at another computer (anything but `localhost`, `127.x.x.x` or `::1`) and the DAW key field is empty, an amber note reading `Remote server, no key set` appears beside the fields. It is a heads-up only: it never blocks connecting. Enter the key from the HOT-Step machine to clear it. A blank Server URL gives no note, because a blank field is not a remote address. An address that is not a valid `http://` or `https://` URL gets the red outline instead (the red outline wins over the amber note), and the old address stays in use.
 
 The DAW key field holds the `X-DAW-Key` value. If your HOT-Step instance has `HOTSTEP_DAW_KEY` set in its environment settings (its `.env` file, not `config.yaml`), enter the same value here. On HOT-Step 1.5.2 and later a key, once set, is needed from every caller, the same computer included; with no key the server answers only callers on the same computer. The key is saved to your user application data folder (`HOT-Step/LINK.settings`), not to the project file. This means the key does not move with a session you share.
 
@@ -74,9 +76,9 @@ Click ARM again while armed to cancel before recording starts.
 
 **In the Standalone:** there is no track to record from. Either drag a WAV file onto the window or click Drop WAV... to open a file chooser. The file is used as-is; no resampling is applied until a generate request goes out.
 
-**Header and button label.** The SOURCE header reads CAPTURED for a clip recorded from the host. In the next build it reads LOADED for a clip that came from a file (a dropped or picked WAV); in 0.5.24 it reads CAPTURED for both. With no clip the header is empty.
+**Header and button label.** The SOURCE header reads CAPTURED for a clip recorded from the host. It reads LOADED for a clip that came from a file (a dropped or picked WAV). With no clip the header is empty.
 
-The third button in the row (to the right of Add as take...) is a status button. It reads CAPTURE while idle and WAITING... once ARM is pressed and the host has not started yet. While recording it reads STOP + KEEP: press it to end the capture now and keep what was recorded. When a clip exists it reads CAPTURED (or LOADED in the next build), with the length in bars when the tempo is known (for example `CAPTURED 4 BARS`). It is only clickable while recording.
+The third button in the row (to the right of Add as take...) is a status button. It reads CAPTURE while idle and WAITING... once ARM is pressed and the host has not started yet. While recording it reads STOP + KEEP: press it to end the capture now and keep what was recorded. When a clip exists it reads CAPTURED (or LOADED for a clip that came from a file), with the length in bars when the tempo is known (for example `CAPTURED 4 BARS`). It is only clickable while recording.
 
 **Add as take...** lists a WAV of your own as a take, with no server needed: you can edit, audition, export and drag it out like any generated take. A file whose true peak is over -1.05 dBTP is listed as a guarded copy in the session folder at -1.05 dBTP; your own file is never written.
 
@@ -127,9 +129,9 @@ Times are from a controlled bench on that specific GPU. Cold-start (model reload
 
 **MiniMax-M3 note:** MiniMax-M3 makes a full song and ignores the requested duration (15 s asked, 20.1 s returned in a field test; 19.2 s and 22.3 s have also been seen). Its first job after a switch is slow because the model loads inside the job (about 5.5 minutes in the 2026-11-13 live run). Use a different backend if you need an exact length.
 
-**HeartMuLa note:** HeartMuLa sings the lyrics you give it and makes one take per request. When HeartMuLa is picked, the Takes slider is limited to 1; if Takes was higher it is set to 1 and a note reads `HeartMuLa makes one take per request; Takes set to 1` for a few seconds. A job is also clamped to 1 take when it is sent. If the HeartMuLa model weights are not installed on the server, the job fails; the next build shows "HeartMuLa is not installed on the server (model weights missing)" followed by the server's own text.
+**HeartMuLa note:** HeartMuLa sings the lyrics you give it and makes one take per request. When HeartMuLa is picked, the Takes slider is limited to 1; if Takes was higher it is set to 1 and a note reads `HeartMuLa makes one take per request; Takes set to 1` for a few seconds. A job is also clamped to 1 take when it is sent. If the HeartMuLa model weights are not installed on the server, the job fails; the job line shows "HeartMuLa is not installed on the server (model weights missing)" followed by the server's own text.
 
-**Settings a backend ignores.** When the selected backend does not use a control, the control is greyed and its tooltip says so (for example `MiniMax-M3 ignores Duration`). Today that is Duration for MiniMax-M3 (and Bars with it, since Bars sets the length), and, in the next build, the Avoid box for SA3 and YuE2. A server that reports its capabilities can grey other controls (BPM, Key, Time sig, Seed). When a take's length is more than 10 % and 2 s away from the one asked for, a note under the Takes list reads `MiniMax-M3 returned 20.1 s for 15 s asked` (the backend name and numbers vary) for a few seconds.
+**Settings a backend ignores.** When the selected backend does not use a control, the control is greyed and its tooltip says so (for example `MiniMax-M3 ignores Duration`). Today that is Duration for MiniMax-M3 (and Bars with it, since Bars sets the length), and the Avoid box for SA3 and YuE2. A server that reports its capabilities can grey other controls (BPM, Key, Time sig, Seed). When a take's length is more than 10 % and 2 s away from the one asked for, a note under the Takes list reads `MiniMax-M3 returned 20.1 s for 15 s asked` (the backend name and numbers vary) for a few seconds.
 
 **VRAM note (SA3 + YuE2 together):** if keep-models-loaded is on in HOT-Step and you switch from SA3 to YuE2 (or vice versa), both models may try to stay resident simultaneously. On a 16 GB GPU this can cause an out-of-memory error for YuE2 batch jobs. If you see a VRAM error, unload models between backends in HOT-Step's settings or turn keep-models-loaded off.
 
@@ -159,7 +161,7 @@ Picks which ACE-Step DiT the server uses. Auto sends nothing (the server keeps i
 
 The Duration slider sets the requested clip length in seconds (5 to 240, default 30, sent as `duration_s`). For YuE2 this is used only as a trim ceiling; the full render time is independent of duration. MiniMax-M3 ignores it (see the Backend section).
 
-**Bars (next build).** The Bars box beside Duration sets the length in bars instead of seconds: the plugin works out the seconds from the BPM and the host time signature (4/4 when there is none) and sends that as the duration, kept inside 5 to 240 s. `Off` (0, the default) means Duration is used. A Bars value overrides the host loop length. The box is greyed, with a tooltip, for a backend that ignores BPM or duration. The Loop button next to it ("Match host loop") sets Bars to the length of the host loop in whole bars. It is available only in a plugin, with the host playing a position, with looping turned on and a loop of at least one bar; otherwise its tooltip says what is missing.
+**Bars.** The Bars box beside Duration sets the length in bars instead of seconds: the plugin works out the seconds from the BPM and the host time signature (4/4 when there is none) and sends that as the duration, kept inside 5 to 240 s. `Off` (0, the default) means Duration is used. A Bars value overrides the host loop length. The box is greyed, with a tooltip, for a backend that ignores BPM or duration. The Loop button next to it ("Match host loop") sets Bars to the length of the host loop in whole bars. It is available only in a plugin, with the host playing a position, with looping turned on and a loop of at least one bar; otherwise its tooltip says what is missing.
 
 The Takes slider sets how many takes to request (1 to 8, default 4). SA3 ignores this and returns one. ACE runs takes as serial jobs. YuE2 batch-4 is the most efficient for generating multiple takes.
 
@@ -179,9 +181,9 @@ Sessions saved before v0.5.14 load both controls as Auto.
 
 The Caption box describes the music you want. It is saved with the project, so it is still there after a project reload or after closing and reopening the plugin window.
 
-**History (next build).** The History button at the right end of the Caption label row opens a menu of the 20 most recent captions that were sent in a job (newest first, long ones cut to 70 characters); pick one to put it back in the Caption box. The menu also keeps up to 24 tags: "Add ... as a tag" stores the highlighted text, or the whole caption when nothing is highlighted, as a tag (40 characters at most), and "Remove tag" deletes one. Each tag shows as a small chip in the label row; click a chip to add its text to the caption. History and tags are shared by every LINK instance and are kept between sessions.
+**History.** The History button at the right end of the Caption label row opens a menu of the 20 most recent captions that were sent in a job (newest first, long ones cut to 70 characters); pick one to put it back in the Caption box. The menu also keeps up to 24 tags: "Add ... as a tag" stores the highlighted text, or the whole caption when nothing is highlighted, as a tag (40 characters at most), and "Remove tag" deletes one. Each tag shows as a small chip in the label row; click a chip to add its text to the caption. History and tags are shared by every LINK instance and are kept between sessions.
 
-**Avoid (next build).** The Avoid box under Caption holds what the music should not have. It is sent as the negative prompt and, on ACE-Step, acts only when Guidance is above 1. SA3 and YuE2 have no such field: with either picked the box is greyed with a tooltip and nothing is sent. Avoid is saved with the project.
+**Avoid.** The Avoid box under Caption holds what the music should not have. It is sent as the negative prompt and, on ACE-Step, acts only when Guidance is above 1. SA3 and YuE2 have no such field: with either picked the box is greyed with a tooltip and nothing is sent. Avoid is saved with the project.
 
 ## Lyrics
 
@@ -223,7 +225,7 @@ The Queue panel, below the job card, lists every generate job in the current ses
 - A job number (`#1`, `#2`, ...) and the caption (or "(no caption)" if empty)
 - A state label: `queued` (waiting its turn), `switching` (asking the server which backend is active and, if it is another one, to make the chosen backend active, before the request is sent; a job never reads `sending` before `switching`), `sending` (the request is being sent to the server, including the upload of a source clip), `running` (accepted by the server, or finished there with takes still downloading), `done`, `partial` (cancelled after some takes had completed; those takes are kept), `failed`, or `cancelled`. The job card header above the queue shows the same word for the selected job (`Job partial`, `Job sending`); only during a backend switch does it differ, reading `Switching to SA3...` where the row reads `switching`
 - A takes counter showing how many takes have downloaded out of the total requested (`2/4`, for example)
-- Progress text on a running job (next build): `Loading model...` while the server loads the model, then the percent done and the time left, for example `45%  ETA 12 s`. When the server gives no time left, the plugin estimates one (`ETA ~12 s`) once the job is over 10 % done and has moved on; before that only the percent shows. The job card above the queue shows the same text.
+- Progress text on a running job: `Loading model...` while the server loads the model, then the percent done and the time left, for example `45%  ETA 12 s`. When the server gives no time left, the plugin estimates one (`ETA ~12 s`) once the job is over 10 % done and has moved on; before that only the percent shows. The job card above the queue shows the same text.
 
 **Removing a waiting job.** A job that has not yet been sent to the server shows a small `x` on the right side of its card. Clicking `x` removes it from the queue; it is never sent. The `x` goes away as soon as the plugin starts sending the job (state `sending`): from then on the job cannot be removed, only cancelled. Jobs that are running or finished do not show `x` either.
 
@@ -243,9 +245,9 @@ If the takes are still unsaved when the plugin closes, their temporary session f
 
 ## Takes grid
 
-The TAKES header shows the number of takes in the list. The list has its own controls (next build): a sort box (Newest, Starred first, Tempo) and a Starred only toggle that hides every take without a star. Below the grid are `+4 MORE LIKE` (four new takes near the selected take, with seeds just past its seed) and `CLEAR UNSTARRED` (moves every unstarred take to the Deleted folder; one Undo brings them all back; it says `Nothing to clear: every take is starred` when there is nothing to move).
+The TAKES header shows the number of takes in the list. The list has its own controls: a sort box (Newest, Starred first, Tempo) and a Starred only toggle that hides every take without a star. Below the grid are `+4 MORE LIKE` (four new takes near the selected take, with seeds just past its seed) and `CLEAR UNSTARRED` (moves every unstarred take to the Deleted folder; one Undo brings them all back; it says `Nothing to clear: every take is starred` when there is nothing to move).
 
-**Keyboard browse (next build).** With the take list focused: the arrow keys move the selection through the grid and audition each take as it is reached, like a sample browser; Space starts or stops the take under the selection; S stars or unstars it. At the first or last take the key does nothing. The keys act only while the list has focus, not while a text box does.
+**Keyboard browse.** With the take list focused: the arrow keys move the selection through the grid and audition each take as it is reached, like a sample browser; Space starts or stops the take under the selection; S stars or unstars it. At the first or last take the key does nothing. The keys act only while the list has focus, not while a text box does.
 
 Takes appear as cells in the scrollable grid as they download. Each cell shows a waveform thumbnail, a star toggle, a `+` button for the Collection and an `x` button to delete the take. Click a cell to select that take for audition. Click the star to mark it as a keeper. A new take (a finished job, Add as take, or a take made in the take editor) is selected as it arrives. A plate at the lower right of the waveform shows the take length in seconds, for example `15.0 s`.
 
@@ -266,7 +268,7 @@ Starred takes are saved in the plugin state so they survive project reload. The 
 **The Deleted folders.** LINK does not use the Windows Recycle Bin, and it does not delete a saved take or a Collection item itself. A deleted file is renamed into a `Deleted` folder next to where it was:
 
 - A saved take: `Deleted` inside the stable folder that holds the take's WAV. It stays there until you empty that folder by hand.
-- A take with the `NOT SAVED` badge: `Deleted` inside that session's temporary folder (`HOTSTEP_LINK/session_...` in the system temp folder). That session folder is temporary: it is removed when the plugin closes, and its `Deleted` folder goes with it. So a deleted unsaved take can be undone only within the undo window, and its file is gone when the plugin closes. No session folder is left behind in the system temp folder for it.
+- A take with the `NOT SAVED` badge: `Deleted` inside that session's temporary folder (`HOT-STEP_LINK/session_...` in the system temp folder; builds up to 0.5.25 used a different folder name there). That session folder is temporary: it is removed when the plugin closes, and its `Deleted` folder goes with it. So a deleted unsaved take can be undone only within the undo window, and its file is gone when the plugin closes. No session folder is left behind in the system temp folder for it.
 - An item removed from the Collection: `Deleted` inside the Collection folder (`Documents/MDMAchine/HOT-STEP LINK/collection/Deleted`), the WAV and its info file. They stay there until you empty that folder by hand. If the WAV is in use or cannot be moved, nothing is moved (`Could not remove <name>: audio file in use or could not be moved, both files kept`). If the info file cannot be moved, the WAV is put back and the item stays in the Collection (`Could not remove <name>: info file could not be moved, both files kept`). In the rare case that the WAV cannot be put back either, the item is removed, the WAV is in `Deleted`, and the footer says that its info file is still in the Collection folder.
 
 LINK never empties the `Deleted` folder of saved takes or of the Collection, and never overwrites a file in a `Deleted` folder: a second file with the same name is stored as `name (2).wav`, `name (3).wav` and so on. You empty these two kinds of folder by hand when you want the disk space back. Files inside `Deleted` are not shown in the grid or in the Collection.
@@ -310,7 +312,7 @@ The editor is laid out in five zones: a header strip, a waveform panel with a fl
 
 **Header strip.** The take file name and file info appear on the left. The POS readout shows the playhead position as bar.beat.tick and seconds (for example `0.4.4 | 0.000 s`). Undo and Redo step through the edit history. Close keeps the current crop points and returns to the main view.
 
-**A/B: original against edit (next build).** A button left of Undo, labelled `A: Edit` or `B: Orig`, compares what you hear against the untouched take. It is not the same as the A and B preset slots in the main window header. A is the edit as it stands (crop, fades, gain, reverse, warp). Click it (or press Ctrl+B) to switch to B, the untouched take at the same position, level matched to the edit so the comparison is not decided by loudness. Click again or press Ctrl+B to switch back. Pressing Play puts it back on A.
+**A/B: original against edit.** A button left of Undo, labelled `A: Edit` or `B: Orig`, compares what you hear against the untouched take. It is not the same as the A and B preset slots in the main window header. A is the edit as it stands (crop, fades, gain, reverse, warp). Click it (or press Ctrl+B) to switch to B, the untouched take at the same position, level matched to the edit so the comparison is not decided by loudness. Click again or press Ctrl+B to switch back. Pressing Play puts it back on A.
 
 **Waveform panel.** The panel holds a ruler in seconds, the warp marker lane, the loop lane, and the waveform (two lanes for stereo). The `S` and `E` crop handles mark the start and end of the crop; the area outside them is dimmed. Drag a handle to move it; Shift + drag places it freely. Handles cannot get closer than 20 ms. Click or drag in the loop lane to set a loop region (green flags with a bar between them). Below the waveform, an overview strip lets you jump to any part of the take by clicking it, and a scroll bar scrolls the view.
 
@@ -384,11 +386,19 @@ Click Export WAV to save the selected take via a file chooser. After any export 
 
 ## MIDI export
 
-Select a take and click Export MIDI. The files are written next to the take's WAV in its stable folder (no file chooser), and the Collection footer lists the folder and the file names:
+Select a take and click Export MIDI. The files are written next to the take's WAV in its stable folder (no file chooser). The Collection footer lists the folder and the file names, and the `Saved to: <folder>` line under the export buttons (with its Show in folder button, the same as for Export WAV) names the folder and the files written.
 
-- `<take name>_hits.mid`: always written. One General MIDI drum note per detected hit (kick, snare, hats or perc).
-- `<take name>_tempo.mid`: written when the take has a tempo (measured, from the file name or from the host). It carries the tempo map and bar markers. A take with no tempo gets no tempo file and its hits are placed at 120 BPM.
-- `<take name>_melody.mid`: written only when the take is tonal (a pitch is held in more than 40 % of the take) and notes were found. It holds the pitched notes.
+**MIDI picker.** The small arrow button beside Export MIDI opens the MIDI picker, a card that sets what Export MIDI and the MIDI drag chip write. It holds these toggles (Per bar and Separate files are the starting choices, everything else starts lit):
+
+- **Drums**: `<take name>_hits.mid`. One General MIDI drum note per detected hit (kick, snare, hats or perc).
+- **Melody**: `<take name>_melody.mid`. Written only when the take is tonal (a pitch is held in more than 40 % of the take) and notes were found. Otherwise it is skipped, with the reason shown.
+- **Chords**: `<take name>_chords.mid`. The chords found in the take, with the key. Skipped with a reason when no chord is found. The next button reads **Per bar** (one chord per bar, the default) or **Per beat** (a chord per beat); the label shows the current choice.
+- **Tempo**: `<take name>_tempo.mid`. Written when the take has a tempo (measured, from the file name or from the host). It carries the tempo map and bar markers. A take with no tempo gets no tempo file and its hits are placed at 120 BPM.
+- **Separate files / One file**: **Separate files** (the default) writes one file per part. **One file** writes a single multitrack file, `<take name>_multitrack.mid`, holding the picked parts.
+
+When no part is picked, or the picked parts find nothing, nothing is written and the Collection footer says why (for example `MIDI export failed: nothing to export: pick a part in the MIDI picker`). After a good export the job line reads `Exported N MIDI files` and the footer lists any part that was skipped, with the reason.
+
+**Note preview.** The picker also shows a small note view of what the current settings would write: one lane per part that has notes, time running left to right and pitch from bottom to top. It rebuilds when the picker opens, when you change a toggle, and when you select another take. It reads `Select a take to preview` with no take, `Building preview...` while it works, `No notes in the selected parts` when the parts hold no notes, and `Nothing selected to write` when every part is off. The preview is made from a temporary copy; nothing is written next to your take until you click Export MIDI.
 
 The melody file and the drum (hits) file share one origin: the same downbeat lands on tick 0 or a whole bar in both, so dropped side by side they line up with each other and with the tempo file. A hit before the first downbeat (a pickup) moves that shared origin one bar earlier for all files.
 
@@ -396,7 +406,7 @@ When the take editor has a loop set, only hits and notes inside the loop are exp
 
 **Quantize.** The Q box (Q Off, Q 1/16, Q 1/8; default Off) snaps exported hits and melody notes to the take's grid. The strength slider (0 to 100 %, default 100 %) sets how far each one moves toward the grid.
 
-**MIDI drag chip.** The `MIDI` chip next to Export MIDI drags the selected take's MIDI files into the DAW. If Export MIDI has not been run for that take, the chip builds the files first (it reads `...` meanwhile, then the job line reads `MIDI ready to drag`); drag again once it is ready. Files built for a drag go to a temporary folder, not next to the take.
+**MIDI drag chip.** The `MIDI` chip next to Export MIDI drags the selected take's MIDI files (the parts picked in the MIDI picker) into the DAW. If Export MIDI has not been run for that take, the chip builds the files first (it reads `...` meanwhile, then the job line reads `MIDI ready to drag`); drag again once it is ready. Files built for a drag go to a temporary folder, not next to the take.
 
 **Drag to timeline note:** this uses the JUCE external drag API (`performExternalDragDropOfFiles`). It was included in the Ableton Live hand test on 2026-10-07 (per `docs/RELEASE_READINESS.md`). Reaper and Bitwig have not been tested by hand; sandboxed hosts (Logic Pro, Bitwig) may block the file drop.
 
@@ -446,15 +456,15 @@ These items are not yet proven in practice. They are listed so you know what to 
 - **Drag to DAW timeline.** Drag to timeline uses the JUCE external drag API (`performExternalDragDropOfFiles`). Tested in Ableton Live on 2026-10-07; Reaper and Bitwig have not been tested by hand. Sandboxed hosts (Logic Pro, Bitwig) may block the file drop.
 
 
-**Known issues in 0.5.24 beta** (full list in [KNOWN_ISSUES.md](KNOWN_ISSUES.md)):
+**Known issues in 0.5.27 beta** (full list in [KNOWN_ISSUES.md](KNOWN_ISSUES.md)):
 
 - **Windows SmartScreen.** The Windows files are not code-signed; SmartScreen warns on first run.
-- **Offbeat downbeat at 3:2.** A take whose tempo estimate is 3:2 off (for example 130 read as 88 bpm) may keep a downbeat off beat 1, which also shifts the bars in its MIDI export. The next build finds the grid phase from the take's own onsets, so the downbeat no longer lands between beats; it can still land on the wrong beat of the bar. Only synthetic takes have been tried.
+- **Offbeat downbeat at 3:2.** A take whose tempo estimate is 3:2 off (for example 130 read as 88 bpm) may keep a downbeat off beat 1, which also shifts the bars in its MIDI export. This build finds the grid phase from the take's own onsets, so the downbeat no longer lands between beats; it can still land on the wrong beat of the bar. Only synthetic takes have been tried.
 - **Fit tag and Fit to bars can use two tempos.** When the host stops sending a position, the fit tags keep the last host tempo while Fit to bars starts from the manual BPM. Set the manual BPM to the session tempo, or start the host transport once.
 - **Only ACE-Step uses the reference track.** SA3, YuE2, MiniMax-M3 and HeartMuLa ignore the captured source; SETTINGS says so beside Mode / strength.
 - **Select all in the Caption box.** Ctrl+A may not select all text in the Caption box in a host; double-click or drag to select, or use Shift+Home and Shift+End. Not settled without a host test.
-- **DAW key shown as stars.** The DAW key field masks every character. The next build adds a Show / Hide button; until then clear the field and paste the key again to check it.
-- **Missing HeartMuLa weights.** The server's own error text is shown. The next build shows a plain message first. The server's real wording for missing weights has never been captured, so the match can miss it.
+- **DAW key shown as stars.** The DAW key field masks every character. The Show / Hide button beside it reveals the key on screen; it changes the display only.
+- **Missing HeartMuLa weights.** The job line shows a plain message first, followed by the server's own error text. The server's real wording for missing weights has never been captured, so the match can miss it.
 - **Recovered duplicates.** Switching between a pre-0.5.14 build and a newer one on the same take folders can leave two copies of a recovered take in `recovered_*`. Delete the duplicates by hand.
 - **Mac.** The AU passes Apple's validation but has not been run in a host. Audition playback on Mac is untested. The Mac Standalone has not yet been launched in a recorded test.
 
@@ -490,7 +500,7 @@ See [docs/HOST_TEST.md](HOST_TEST.md) for the checklist that covers these items 
 | File type | Location |
 |---|---|
 | Stable takes (persisted) | `Documents/MDMAchine/HOT-STEP LINK/takes/<session>/` |
-| Temp session folder (active session) | `<system temp>/HOTSTEP_LINK/session_<date>_<time>_<6 characters>/` |
+| Temp session folder (active session) | `<system temp>/HOT-STEP_LINK/session_<date>_<time>_<6 characters>/` |
 | DAW key | `<AppData>/HOT-Step/LINK.settings` |
 
 Temp session folders from previous plugin instances are cleaned up shortly after startup if they are older than 24 hours, but only when the instance that made them is no longer running and every take in them is recorded as saved. Each instance holds a lock file (`owner.lock`) in its session folder while it runs; a folder whose lock is held is never cleaned up or recovered from by another instance, in the same host or in another program. An instance that could not create its lock file is left alone by the other instances in the same host, and it tries again to create the lock in the background. A folder from an older version of the plugin has no lock file: if it has a `hslink_unsaved.txt` list of unsaved takes, a newer instance recovers those takes into `recovered_<session>/` at once and then deletes only the list; without a list, the folder is not touched until its newest file is a day old. Each saved take gets a line in `saved.log` in its folder, and a folder that holds a take without such a line is not removed, whatever its age; if the stable folder stays unwritable, these folders stay until the takes are saved or you delete them yourself. The 24 hour cleanup follows the same keep rule as recovery: a folder holding a file it does not know, an unknown subfolder or a cut-short `.part` is left alone and named once in the log. A file of zero bytes is never treated as a take. When the plugin closes it deletes its own temp session folder, except when the folder still holds the only copy of a take: a take whose copy to the stable folder failed (the copy is retried in the background, but not at close), or a starred take with no stable copy.

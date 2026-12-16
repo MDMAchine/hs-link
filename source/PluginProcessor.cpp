@@ -21,7 +21,7 @@ namespace
 
 static const juce::Identifier kStarredId ("Starred"), kStarId ("Take"), kStarNameId ("name");
 
-// Debug file log, off unless HSLINK_DEBUG_LOG=1. Writes to %TEMP%\HOTSTEP_LINK\link_debug.log.
+// Debug file log, off unless HSLINK_DEBUG_LOG=1. Writes to %TEMP%\HOT-STEP_LINK\link_debug.log.
 // Never called on the audio thread. dbgLogOnce skips a line already written with the same key.
 namespace HslinkDebugLog
 {
@@ -40,7 +40,7 @@ namespace HslinkDebugLog
         if (! enabled())
             return;
         std::lock_guard<std::mutex> g (mtx());
-        auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("HOTSTEP_LINK");
+        auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (kHslTempFolder);
         dir.createDirectory();
         dir.getChildFile ("link_debug.log").appendText (juce::Time::getCurrentTime().toString (true, true, true, true)
                                                         + " " + msg + juce::newLine, false, false, nullptr);
@@ -678,6 +678,7 @@ TakeGrid::Model TakeGrid::build (const std::vector<HslinkTakeEntry>& takes, int 
         c.resolved = t.resolvedTempo;
         c.gridEdit = t.gridEdit;
         c.durationS = t.durationS;
+        c.generator = generatorLabelOf (t.backend);
         m.cells.push_back (c);
     }
     return m;
@@ -770,6 +771,22 @@ juce::String TakeGrid::lengthTextOf (double seconds)
         return juce::String (seconds, 1) + " s";
     const int total = juce::roundToInt (seconds);
     return juce::String (total / 60) + ":" + juce::String (total % 60).paddedLeft ('0', 2);
+}
+
+juce::String TakeGrid::generatorLabelOf (const juce::String& backendId)
+{
+    const auto id = backendId.trim().toLowerCase();
+    if (id.isEmpty() || id == "auto")
+        return {};
+    return DawWorker::backendLabel (id);
+}
+
+int TakeGrid::generatorPillWidth (int roomPx, int textPx)
+{
+    if (roomPx <= 0 || textPx <= 0)
+        return 0;
+    const int w = juce::jmin (textPx + 10, roomPx / 2);
+    return roomPx - w >= kGeneratorNameMin ? w : 0;
 }
 
 TakeGrid::TempoTag TakeGrid::tempoTagOf (int tempoState, const TempoMeasure::Result& tempo)
@@ -2348,9 +2365,9 @@ void HotStepLinkProcessor::storeTakeTempo (const juce::File& tempFile, bool meas
     // A take inside its delete undo window is out of the list; Undo brings it back.
     if (pendingDelete.active && pendingDelete.entry.temp == tempFile)
         apply (pendingDelete.entry);
-    for (auto& r : pendingRest)
-        if (r.entry.temp == tempFile)
-            apply (r.entry);
+    for (auto& rest : pendingRest)
+        if (rest.entry.temp == tempFile)
+            apply (rest.entry);
 }
 
 bool HotStepLinkProcessor::waitTakeMeasureIdle (int timeoutMs)
@@ -2970,7 +2987,7 @@ juce::String HotStepLinkProcessor::loadStoredKey()
 // file (a test's scratch file) has its own lock.
 static juce::String settingsLockName (const juce::File& f)
 {
-    return "HOTSTEP_LINK.settings." + juce::String::toHexString (f.getFullPathName().toLowerCase().hashCode64());
+    return juce::String (kHslTempFolder) + ".settings." + juce::String::toHexString (f.getFullPathName().toLowerCase().hashCode64());
 }
 
 #if defined (HSLINK_TEST_HOOKS)
@@ -5454,6 +5471,11 @@ bool DawWorker::parseStatus (const juce::String& body, DawStatus& s)
         }
     const auto caps = v["capabilities"];
     s.capsKnown = false; s.capsBackend = {}; s.capsCovered = 0; s.capsIgnored = 0;
+    s.stemNames.clear();
+    if (auto* arr = caps["stems"].getArray())
+        for (const auto& e : *arr)
+            if (e.isString() && e.toString().trim().isNotEmpty())
+                s.stemNames.addIfNotAlreadyThere (e.toString().trim());
     // capabilities.up false: the engine's probe failed and it sent a placeholder manifest
     // (bpm/keyscale/seed false). Treat that as no block so a transient fault does not grey
     // BPM, Key and Seed; the hand table is used and the source reads as fallback.
@@ -5626,6 +5648,36 @@ juce::String DawJobRequest::resolveModel (const juce::String& mode, const juce::
     if (backend != "ace")
         return {};
     return aceModel == 1 ? juce::String ("turbo") : aceModel == 2 ? juce::String ("base") : juce::String();
+}
+
+juce::String DawJobRequest::stemsRequestIssue (const juce::String& mode, const juce::String& backend,
+                                               const juce::String& op, const juce::StringArray& names,
+                                               const juce::StringArray& listed)
+{
+    if (testNoStems || mode != "stems")
+        return {};
+    // Only ACE has extract (engine features flag); the rest would 400, so say so up front.
+    if (backend != "ace")
+        return "stems need the ACE-Step generator";
+    if (op != "keep" && op != "remove")
+        return "stems: choose keep or remove";
+    if (names.isEmpty())
+        return "tick at least one stem";
+    // The real server answers remove-every-stem with a 400 ("leaves nothing to render"), so catch
+    // it here. Needs the engine's own list; with none known the server stays the judge.
+    if (! testNoRemoveAllGate && op == "remove" && ! listed.isEmpty())
+    {
+        bool all = true;
+        for (const auto& l : listed)
+            if (! names.contains (l))
+            {
+                all = false;
+                break;
+            }
+        if (all)
+            return "removing every stem leaves nothing to render";
+    }
+    return {};
 }
 
 int DawJobRequest::maxTakesForBackend (const juce::String& backendId)
@@ -5825,6 +5877,19 @@ juce::String DawJobRequest::toJson() const
     // Reference strength: only ACE-Step reads src_audio, so only send it there with a source.
     if (coverStrength >= 0.0 && expectedBackend == "ace" && sourceWav != juce::File())
         o->setProperty ("cover_strength", juce::jlimit (0.0, 1.0, coverStrength));
+    // Keep/remove stems: only in stems mode, only for ACE (the one backend with extract),
+    // only with a valid op and at least one name. Anything else sends no field.
+    if (! testNoStems && stemsRequestIssue (mode, expectedBackend, stemsOp, stemNames).isEmpty()
+        && mode == "stems")
+    {
+        auto* st = new juce::DynamicObject();
+        st->setProperty ("op", stemsOp);
+        juce::Array<juce::var> arr;
+        for (const auto& n : stemNames)
+            arr.add (n);
+        st->setProperty ("names", arr);
+        o->setProperty ("stems", juce::var (st));
+    }
 #if ! defined (HSLINK_TEETH_NO_REGION)
     if (hasRegion)
     {
@@ -6010,8 +6075,8 @@ juce::File DawWorker::tempRoot()
 {
     const auto env = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEMP_ROOT", {});
     if (env.isNotEmpty() && juce::File::isAbsolutePath (env))
-        return juce::File (env).getChildFile ("HOTSTEP_LINK"); // never the user folder itself
-    return juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("HOTSTEP_LINK");
+        return juce::File (env).getChildFile (kHslTempFolder); // never the user folder itself
+    return juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (kHslTempFolder);
 }
 
 std::atomic<bool> DawWorker::protectByDefault { true };
@@ -6186,8 +6251,8 @@ juce::Time DawWorker::newestContentTime (const juce::File& d)
 int DawWorker::cleanupStaleTemp (const juce::File& root, juce::int64 maxAgeMs, juce::Time now,
                                  const std::function<bool()>& shouldStop)
 {
-    // Only ever inside a folder named HOTSTEP_LINK, never recursing outside it.
-    if (! root.isDirectory() || root.getFileName() != "HOTSTEP_LINK")
+    // Only ever inside a folder named HOT-STEP_LINK (kHslTempFolder), never recursing outside it.
+    if (! root.isDirectory() || root.getFileName() != kHslTempFolder)
         return 0;
     const auto cutoff = now - juce::RelativeTime::milliseconds (maxAgeMs);
     int removed = 0;
@@ -6267,7 +6332,12 @@ juce::String DawWorker::takeFileName (const DawJob& j, int n)
     if (! takeIdInName.load()) // teeth only: the old temp name
         return "job" + juce::String (j.localId) + "_" + j.serverId + "_take" + juce::String (n) + ".wav";
 #endif
-    return StableTakes::makeTakeName (j.request.caption, j.request.expectedBackend, n + 1, j.request.bpm);
+    // A stems take is named by its stem (the engine's name, first in the file name), so the grid
+    // shows "vocals ..." and "drums ..." and each file drags out on its own.
+    auto caption = j.request.caption;
+    if (juce::isPositiveAndBelow (n, j.takeStems.size()) && j.takeStems[n].isNotEmpty())
+        caption = j.takeStems[n] + (caption.trim().isEmpty() ? juce::String() : " " + caption);
+    return StableTakes::makeTakeName (caption, j.request.expectedBackend, n + 1, j.request.bpm);
 }
 
 juce::File DawWorker::partFileFor (const juce::File& take)
@@ -6589,7 +6659,12 @@ bool DawWorker::applyJobJson (const juce::String& body, DawJob& j)
     // Optional (newer servers): absent on old servers, so phase stays empty and ETA shows as before.
     j.phase = v["phase"].isString() ? v["phase"].toString() : juce::String();
 #endif
-    if (! v["take_count"].isVoid()) j.takeCount = DawJob::effectiveTakeCount (j.request.takes, (int) v["take_count"]);
+    // A stems job has no "takes" count of its own: the engine makes one take per stem, so its count
+    // is the take total (the request's takes value would cap it at 1).
+    const bool stemsJob = j.request.mode == "stems" && ! DawJobRequest::testStemsOneTake;
+    if (! v["take_count"].isVoid())
+        j.takeCount = stemsJob && (int) v["take_count"] > 0 ? (int) v["take_count"]
+                                                              : DawJob::effectiveTakeCount (j.request.takes, (int) v["take_count"]);
     if (! v["takes_done"].isVoid())
         j.takesReady = (int) v["takes_done"];
     else if (const auto* takes = v["takes"].getArray())
@@ -6600,6 +6675,8 @@ bool DawWorker::applyJobJson (const juce::String& body, DawJob& j)
             if (! t["ready"].isVoid()) { ++flagged; if ((bool) t["ready"]) ++ready; }
         j.takesReady = flagged > 0 ? ready : takes->size();
     }
+    if (j.request.mode == "stems" && DawJobRequest::testStemsOneTake && j.takesReady > 1)
+        j.takesReady = 1; // teeth only: the code before slice 3 landed one take for a stems job
     if (v["error"].isString())      j.error = plainServerError (j.request.expectedBackend, v["error"].toString(), {}, &j.errorFull);
 #if defined (HSLINK_TEST_HOOKS)
     if (v["error"].isString() && testWeightsMutant.load() == 3) // teeth 3: this site shows the server text as sent
@@ -6618,6 +6695,11 @@ bool DawWorker::applyJobJson (const juce::String& body, DawJob& j)
             j.takeSeeds.add (t["seed"].isVoid() || t["seed"].isUndefined() || t["seed"].isString()
                                  ? (juce::int64) -1 : (juce::int64) t["seed"]);
         DawJob::resolveTakeSeeds (j.takeSeeds);
+        // Stems jobs: the engine names the stem each take holds (takes[n].stem). Kept as sent, trimmed.
+        j.takeStems.clearQuick();
+        if (j.request.mode == "stems" && ! DawJobRequest::testStemsOneTake)
+            for (const auto& t : *tk)
+                j.takeStems.add (t["stem"].isString() ? t["stem"].toString().trim() : juce::String());
     }
     if (v["timesig"].isString())    j.timesig = v["timesig"].toString();
     if (const auto* tg = v["tags"].getArray())
@@ -7518,6 +7600,16 @@ void DawWorker::stepJob (DawJob& j)
         return;
     }
 
+    // Takes download only once the job is done (or partial): the server lists a finished take of a running
+    // job with ready:false. This is the teeth switch for that gate (release: always false).
+    auto earlyDl = [&j]
+    {
+#if defined (HSLINK_TEST_HOOKS)
+        return DawJobRequest::testEarlyDownload && j.state == S::running && j.request.mode == "stems" && j.takesReady > j.takeFiles.size();
+#else
+        return false;
+#endif
+    };
     if (j.state == S::queued || j.state == S::running)
     {
         bool pollNow = now >= j.nextPollMs;
@@ -7568,11 +7660,12 @@ void DawWorker::stepJob (DawJob& j)
             }
 #endif
         }
-        if (! j.isTerminal())
+        if (! j.isTerminal() && ! earlyDl())
             return;
     }
 
-    if ((j.state == S::done || j.state == S::partial) && ! j.isUnderstand && ! j.downloadsComplete)
+    const bool early = earlyDl();
+    if ((j.state == S::done || j.state == S::partial || early) && ! j.isUnderstand && ! j.downloadsComplete)
     {
         const auto folder = getTakesFolder();
         folder.createDirectory();
@@ -7647,9 +7740,12 @@ void DawWorker::stepJob (DawJob& j)
                 }
             }
         }
-        if (j.takeFiles.size() < j.takesReady)
-            j.state = j.takeFiles.isEmpty() ? S::failed : S::partial;
-        j.downloadsComplete = true;
+        if (! early)
+        {
+            if (j.takeFiles.size() < j.takesReady)
+                j.state = j.takeFiles.isEmpty() ? S::failed : S::partial;
+            j.downloadsComplete = true;
+        }
     }
 }
 
@@ -7779,6 +7875,8 @@ DawJobRequest HotStepLinkProcessor::makeRequest (const juce::String& caption, do
     }
     r.takes = DawJobRequest::clampTakesForBackend (r.takes, r.expectedBackend);
     r.coverStrength = getCoverStrength();
+    r.stemsOp = getStemsOp();
+    r.stemNames = getStemNames();
     if (auto* m = apvts.getRawParameterValue ("aceModel"))
         r.aceModel = juce::jlimit (0, 2, (int) std::lround (m->load()));
 #if ! defined (HSLINK_TEETH_NO_SEED_KEY)
@@ -7836,16 +7934,51 @@ void HotStepLinkProcessor::setCoverStrength (double v)
     apvts.state.setProperty (kCoverStrengthId, juce::jlimit (0.0, 1.0, v), nullptr);
 }
 
+static const juce::Identifier kStemsOpId ("stemsOp"), kStemNamesId ("stemNames");
+
+juce::String HotStepLinkProcessor::getStemsOp() const
+{
+    const auto op = apvts.state.getProperty (kStemsOpId, "keep").toString();
+    return op == "remove" ? juce::String ("remove") : juce::String ("keep");
+}
+
+void HotStepLinkProcessor::setStemsOp (const juce::String& op)
+{
+    apvts.state.setProperty (kStemsOpId, op == "remove" ? "remove" : "keep", nullptr);
+}
+
+juce::StringArray HotStepLinkProcessor::getStemNames() const
+{
+    juce::StringArray out;
+    out.addTokens (apvts.state.getProperty (kStemNamesId, "").toString(), ",", "");
+    out.trim();
+    out.removeEmptyStrings();
+    out.removeDuplicates (false);
+    return out;
+}
+
+void HotStepLinkProcessor::setStemNames (const juce::StringArray& names)
+{
+    juce::StringArray clean;
+    for (auto n : names)
+    {
+        n = n.trim().replaceCharacter (',', ' ').trim(); // comma is the stored separator
+        if (n.isNotEmpty())
+            clean.addIfNotAlreadyThere (n);
+    }
+    apvts.state.setProperty (kStemNamesId, clean.joinIntoString (","), nullptr);
+}
+
 static const juce::Identifier kAceModeId ("aceModeId");
 
 int HotStepLinkProcessor::getAceModeId() const
 {
-    return juce::jlimit (1, 3, (int) apvts.state.getProperty (kAceModeId, 1));
+    return juce::jlimit (1, 4, (int) apvts.state.getProperty (kAceModeId, 1));
 }
 
 void HotStepLinkProcessor::setAceModeId (int id)
 {
-    apvts.state.setProperty (kAceModeId, juce::jlimit (1, 3, id), nullptr);
+    apvts.state.setProperty (kAceModeId, juce::jlimit (1, 4, id), nullptr);
 }
 
 const char* HotStepLinkProcessor::keyName (int index)
@@ -9526,9 +9659,10 @@ bool HotStepLinkProcessor::setSourceFile (const juce::File& wav)
     sourceLenS = (double) rd->lengthInSamples / rd->sampleRate;
     sourceStartPpq = 0.0;
 #if ! defined (HSLINK_TEETH_NO_TEMPO_GATE)
-    // A loaded file has no known tempo: not 120 and not the tempo of the capture before.
-    // pollCapture sets the tempo of its own take after this call.
-    sourceBpm = 0.0;
+    // A loaded file has no known tempo unless it states one (an acid chunk, as the takes this plugin
+    // writes do): not 120 and not the tempo of the capture before. pollCapture sets the tempo of its
+    // own take after this call.
+    sourceBpm = WavTempoTag::readTempo (wav);
 #endif
     return true;
 }
@@ -9578,6 +9712,13 @@ bool HotStepLinkProcessor::prepareSourceJob (DawJobRequest& r, double manualStar
 {
     if (! modeNeedsSource (r.mode))
         return true;
+    // Stems: a non-ACE backend or an empty tick list is refused here, before the source gate.
+    if (const auto issue = DawJobRequest::stemsRequestIssue (r.mode, r.expectedBackend, r.stemsOp, r.stemNames);
+        issue.isNotEmpty())
+    {
+        err = issue;
+        return false;
+    }
 #if ! defined (HSLINK_TEETH_NO_SOURCE_GATE)
     if (! sourceReady())
     {
@@ -9593,7 +9734,7 @@ bool HotStepLinkProcessor::prepareSourceJob (DawJobRequest& r, double manualStar
     // A take captured with no host tempo: the host loop is in beats and cannot be
     // turned into seconds. The job is refused: a repaint with no region would not be
     // what the user selected. A new capture with a host tempo repaints as before.
-    if (! standalone && ! (sourceBpm > 0.0))
+    if (! standalone && (! (sourceBpm > 0.0) || sourceFromFile)) // a loaded file's start is not on the host timeline
     {
         err = "repaint needs a host tempo";
         return false;
@@ -9631,8 +9772,12 @@ int HotStepLinkProcessor::getModeId() const
 void HotStepLinkProcessor::setModeId (int id)
 {
     const juce::SpinLock::ScopedLockType sl (textLock);
-    textModeId = juce::jlimit (1, 3, id);
+    textModeId = juce::jlimit (1, 4, id);
 }
+
+static const juce::Identifier kTakeHostFollowId ("takeHostFollow");
+bool HotStepLinkProcessor::getTakeHostFollow() const { return (bool) apvts.state.getProperty (kTakeHostFollowId, true); }
+void HotStepLinkProcessor::setTakeHostFollow (bool on) { apvts.state.setProperty (kTakeHostFollowId, on, nullptr); }
 
 double HotStepLinkProcessor::getManualBpm() const
 {
@@ -9683,7 +9828,7 @@ HotStepLinkProcessor::GenSettings HotStepLinkProcessor::GenSettings::fromTree (c
     const auto sd = t.getProperty ("seed", "-1").toString().getLargeIntValue();
     s.seed = sd < 0 ? (juce::int64) -1 : sd;
     s.keyIndex = juce::jlimit (0, kNumKeys, (int) t.getProperty ("keyIndex", 0));
-    s.modeId = juce::jlimit (1, 3, (int) t.getProperty ("mode", 1));
+    s.modeId = juce::jlimit (1, 4, (int) t.getProperty ("mode", 1));
     s.backend = juce::jlimit (0, 5, (int) t.getProperty ("backend", 0)); // Auto..HeartMuLa
     s.aceModel = juce::jlimit (0, 2, (int) t.getProperty ("aceModel", 0));
     return s;

@@ -17,4 +17,10 @@ namespace WavTempoTag
     // False (file untouched) when bpm <= 0 or not finite, the file is not a plain
     // RIFF/WAVE (RF64 is skipped), or its fmt/data chunks are missing or broken.
     bool inject (const juce::File& wav, double bpm, juce::String* error = nullptr);
+
+    // The tempo an "acid" chunk of a RIFF/WAVE file states (the float WavTempoTag writes), or 0 when
+    // there is none: not a plain WAV, no acid chunk, a one-shot flag, or a value outside
+    // kMinTempo..kMaxTempo. Reads chunk headers only, never the audio, and never changes the file.
+    constexpr double kMinTempo = 30.0, kMaxTempo = 300.0;
+    double readTempo (const juce::File& wav);
 }

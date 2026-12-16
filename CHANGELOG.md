@@ -2,9 +2,39 @@
 
 All notable changes to HOT-STEP LINK.
 
-Development through v0.4.0 happened inside the MDMAchine_VST monorepo. The plugin was split into this repository at commit 87f1ddc.
+Development through v0.4.0 happened inside the internal plugin repo. The plugin was split into this repository at commit 87f1ddc.
 
 ---
+
+## v0.5.27 -- 2026-12-15
+
+Changes since v0.5.26. This list was drawn up from the commit history of the source; features marked "not tried by hand" have test coverage (against a stub server) but have not been used with a real server or in a DAW.
+
+- Stems (keep / remove): a `stems` mode in the Mode box (ACE-Step only) with a Keep / Remove switch and a tick list of the stems the server reports in its status. The request carries the operation and the stem names, and the choice is saved. Generate is off, with the reason shown, when the server reports no stems or the backend is not ACE-Step; removing every stem is not sent, because the server refuses it. Each stem that comes back lands as its own take, named by the stem. The tick columns follow the longest stem name, so the server's 12 stem names fit. Not tried by hand.
+- Take grid: each take cell shows the backend that made it as a small pill beside the name; it is dropped when the cell is narrow, and Auto or an empty label shows none.
+- Source tempo: a loaded WAV that carries an acid tempo tag (30 to 300) uses it as the source tempo. A repaint in a plugin still refuses a loaded file.
+- Take editor: Cut / Splice and the warp render now keep the take's In and Out fades (sine ramps, the same as crop); the WARP & QUANTIZE card says audio outside S/E is dropped; the footer cue is cut to fit a narrow slice, and the host-tempo cue no longer draws over the Result line.
+- Standalone: the settings file lives in the folder named by `HSLINK_STANDALONE_SETTINGS_DIR` when that variable is set, so a test run does not touch the saved settings.
+- Tests and tools: groups for stems, take generator label, fades, clip tempo, the settings folder and warp-limit cue; the stub speaks the server's stem shape; guards for the README and Manual picture names, the Mac plist keys in the built zip, and the host-status tables; a live-check preflight script; `run_standalone_scratch.ps1` can run the Standalone against a scratch settings folder.
+
+## v0.5.26 -- 2026-12-12
+
+Changes since v0.5.25. This list was drawn up from the commit history of the source; features marked "not tried by hand" have test coverage but have not been used in a DAW.
+
+- Temp folders: the debug log folder, the session temp folder, the settings lock and the MIDI drag folder in the system temp folder are now named `HOT-STEP_LINK` (`HOT-STEP_LINK_midi` for MIDI drag). Builds up to 0.5.25 used a different name there; those old folders are not cleaned up by this build and can be deleted by hand.
+- Prompt card: a Bars box beside Duration (length from BPM and the host time signature), an Avoid field (negative prompt), a History menu of the last 20 captions with tag chips, and controls the chosen backend ignores are greyed from the server's reported capabilities.
+- Job card and queue rows show the percent done and the time left when the server reports progress.
+- Take list: sort box (Newest, Starred first, Tempo), Starred only toggle, and keyboard browse (arrow keys move and audition, Space plays, S stars).
+- Take editor: A/B button (A: Edit, B: Orig, also Ctrl+B) compares the edit against the untouched take, level matched.
+- Take editor, slicing: a SLICE mode on the warp lane with a sensitivity slider and By beat / By bar, slice markers saved with the take and carried into crop, mirror, cut and loop takes, and a slice export that writes one file per slice with 2 ms fades. Not tried by hand.
+- Take editor, warp: a derived take (crop, loop, warp, stretch) no longer copies its source's warp markers; a warp drag that leaves a segment outside shows a cue on the lane; Apply warp tooltip says only the S/E section is kept; a take with a 3:2 tempo estimate gets its grid phase from the onsets.
+- Drag export: a confident downbeat is padded onto a bar line, with a `db +N ms` note in the tag; a loop export keeps the hand grid when the loop is whole beats. Not tried by hand.
+- Retroactive capture: an opt-in LISTEN control and a GRAB 4 BARS row keep the last bars played by the host. Not tried by hand.
+- Stored Raw / Auto-Warp mode for a take opened in the editor (default Raw). Not tried by hand.
+- MIDI picker: a note view of what the current settings would write (one lane per part).
+- Collection: user tags on items, with a tag box.
+- Server URL: the `HSLINK_SERVER_URL` override is honoured only for a well-formed loopback URL; a blank Server URL gives no remote-server note. A key typed into the DAW key field is saved once after a typing pause, on focus loss or on close.
+- Test builds: a missing contract stub is reported as SKIPPED (exit 77), every test exe redirects the four user-path variables, a stall watchdog ends a hung run, and HSLINK_Tests refuses to build without the test hooks.
 
 ## v0.5.25 -- 2026-12-11
 
@@ -217,7 +247,7 @@ Changes since v0.5.20 (4c4f830):
 - Tests (queue): the cancel check inside the real HTTP request path now has its own cases, `HSLINK_Tests backend` S-t, S-u, S-v (6 checks). Until now it was reached only through the test stand-in, which shares the predicate but not the code in `request()`. A small counting HTTP listener inside the test (127.0.0.1, a free port chosen by the OS, one thread, joined on stop) takes the worker's real requests: the control S-t counts 1 `GET /api/backends` and 1 switch POST; a Cancel before the question (S-u) counts 0 of both, a Cancel before the switch (S-v) 1 question and 0 switch POSTs with the listener's backend unchanged. Both fail with `HSLINK_TEETH=NO_CANCEL_BEFORE_PUBLISH` (S-u 1 GET, S-v 1 POST). Tests only, nothing under `source/` changed.
 - Tests (takes): closed the flaky check "G6: that take is listed in the marker for the next start" (failed about 2 of 10 full runs, passed on a rerun). The test read the marker once, right after the take file appeared, while the saver thread was replacing the marker with the same text; a read inside that replace cannot open the file and looked like an empty marker. G6 now reads the marker with `readMarkerSettled`, which repeats a failed or empty read as a later start would. New counted check G6-M: 300 marker replaces on one thread against reads on another, 0 settled reads without the take's line (single reads without it: 126 to 153 of about 1,500 to 1,800). It fails with `HSLINK_TEETH=PLAIN_MARKER_READ` (1,449 of 5,124); those teeth are statistical. Default suite 726 PASS, 0 FAIL. No change to what the plugin does: it never reads the marker of a live folder.
 - Build (deploy): new `tools\deploy.ps1` copies the VST3 bundle and the Standalone exe to one plugin folder (`<Dest>\VST3\HOT-STEP LINK.vst3` and `<Dest>\Standalone\HOT-STEP LINK.exe`). The default `-Dest` is the maintainer's folder `<plugin folder>`; `-Dest` overrides it, `-DryRun` shows the plan. It refuses any destination under Program Files, stops without copying when a destination file is open in a host (exit 3), warns on an artefact older than the last source commit, never deletes, and prints the git hash plus path, size, time and version of each file. `COPY_PLUGIN_AFTER_BUILD` stays `FALSE`. No CLAP is built, so nothing is deployed to a CLAP folder.
-- Docs: README "Install" now describes the scripted deploy (before: a hand copy into `%APPDATA%` or `C:\Program Files\Common Files\VST3`, with the wrong bundle name `HOTSTEP_LINK.vst3`). DEVELOPING has a "Build and deploy" section, HOST_TEST names the scan path for Ableton, Samplitude and Reaper, and a new `docs/LESSONS.md` holds lessons learned.
+- Docs: README "Install" now describes the scripted deploy (before: a hand copy into `%APPDATA%` or `C:\Program Files\Common Files\VST3`, with a bundle name the build does not produce). DEVELOPING has a "Build and deploy" section, HOST_TEST names the scan path for Ableton, Samplitude and Reaper, and a new `docs/LESSONS.md` holds lessons learned.
 - Check: pluginval strictness 5 on the deployed bundle (v0.5.0, build of 4621d4b) passed.
 
 - Tests (queue): a stub case for the switch mark set when a job is picked, `HSLINK_Tests backend` S-s. A new test-only hook (`testBeforeStep`) runs between the pick and the per-job step and reads the row there: label `switching`, mark `SA3`, 0 backend questions sent yet. It fails with `HSLINK_TEETH=NO_EARLY_SWITCH_MARK` (label `sending`, empty mark). S-m and S-n no longer need every short label to be sampled: the sampled labels must be in the wanted order with none repeated, start `queued`, end `done`, include `switching` and never show `sending` before it. They fail with `HSLINK_TEETH=MARK_BELOW_GET` (`queued, sending, switching, sending, running, done` and `queued, sending, running, done`). Both switches model the older behaviour at run time; they are not builds of the older commits. No change to what the plugin does.
@@ -336,7 +366,7 @@ Split to its own repository. The plugin ID changed (company `HOT-Step`, new plug
 
 ---
 
-## [0.4.0] - 2026 (in MDMAchine_VST, commit 92e21f78)
+## [0.4.0] - 2026 (in the internal plugin repo, commit 92e21f78)
 
 R6: stable take folder, drag to timeline, Export WAV.
 
@@ -349,7 +379,7 @@ R6: stable take folder, drag to timeline, Export WAV.
 
 ---
 
-## [0.3.0] - 2026 (in MDMAchine_VST, commit d9cf6ff6)
+## [0.3.0] - 2026 (in the internal plugin repo, commit d9cf6ff6)
 
 R5a and R5b: take grid and level-matched audition.
 
@@ -360,7 +390,7 @@ R5a and R5b: take grid and level-matched audition.
 
 ---
 
-## Pre-0.3.0 (R1 through R4, in MDMAchine_VST)
+## Pre-0.3.0 (R1 through R4, in the internal plugin repo)
 
 These rounds built the scaffold and the network layer. No explicit version tags were applied during this phase.
 

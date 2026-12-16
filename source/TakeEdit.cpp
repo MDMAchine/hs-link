@@ -311,6 +311,17 @@ namespace
                     dst[ls - x + i] = (float) ((double) src[ls - x + i] * std::cos (t) + (double) src[le + i] * std::sin (t));
                 }
                 std::copy (src + le + x, src + len, dst + ls);
+                // The take's In and Out fades on the ends of the spliced result, the same
+                // sine ramps as the crop render (the join itself is the crossfade above).
+                if (levelMutant != lvMutNoFade)
+                {
+                    const juce::int64 fIn = juce::jmin ((juce::int64) std::llround (d.fadeInMs * sr / 1000.0), res.outSamples);
+                    const juce::int64 fOut = juce::jmin ((juce::int64) std::llround (d.fadeOutMs * sr / 1000.0), res.outSamples);
+                    for (juce::int64 i = 0; i < fIn; ++i)
+                        dst[i] *= (float) std::sin (((double) i + 0.5) / (double) fIn * kHalfPi);
+                    for (juce::int64 i = 0; i < fOut; ++i)
+                        dst[res.outSamples - 1 - i] *= (float) std::sin (((double) i + 0.5) / (double) fOut * kHalfPi);
+                }
             }
             res.used.loopStart = ls;
             res.used.loopEnd = le;
@@ -395,6 +406,21 @@ namespace
                 out = std::move (part);
             }
             res.outSamples = out.getNumSamples();
+            // The take's In and Out fades on the ends of the warped section, the same
+            // sine ramps as the crop render (the gain follows below, on the whole result).
+            if (levelMutant != lvMutNoFade)
+            {
+                const juce::int64 fIn = juce::jmin ((juce::int64) std::llround (d.fadeInMs * sr / 1000.0), res.outSamples);
+                const juce::int64 fOut = juce::jmin ((juce::int64) std::llround (d.fadeOutMs * sr / 1000.0), res.outSamples);
+                for (int c = 0; c < out.getNumChannels(); ++c)
+                {
+                    float* dst = out.getWritePointer (c);
+                    for (juce::int64 i = 0; i < fIn; ++i)
+                        dst[i] *= (float) std::sin (((double) i + 0.5) / (double) fIn * kHalfPi);
+                    for (juce::int64 i = 0; i < fOut; ++i)
+                        dst[res.outSamples - 1 - i] *= (float) std::sin (((double) i + 0.5) / (double) fOut * kHalfPi);
+                }
+            }
             res.used.cropStart = cs;
             res.used.cropEnd = ce;
         }

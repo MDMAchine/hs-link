@@ -358,6 +358,309 @@ int main()
         check (at == 1 && countAfter + 1 == countBefore && movedAfterReset == 0 && onAfterReset, "E: double-click removes the dropped marker; Reset markers stays on");
     }
 
+    // G (card link-take-editor-send-autowarp-1215-r1): Send to takes follows the real dirty state, and
+    // AUTO-WARP never overwrites a known file tempo with a different measured one.
+    {
+        const auto loopFile = root.getChildFile ("loop88.wav");
+        check (writeWav (loopFile, sr, 8 * 48000), "G: setup 8 s WAV written");
+        auto fakeTempo = [] (double bpm, double conf, TempoMeasure::Level lvl, double downbeat, double onsetBpm, double lenSec)
+        {
+            TempoMeasure::Result r;
+            r.valid = lvl >= TempoMeasure::Level::medium;
+            r.bpm = bpm;
+            r.confidence = conf;
+            r.level = lvl;
+            r.downbeatSec = downbeat;
+            r.downbeatSnappedSec = downbeat;
+            for (double t = 0.0; t < lenSec - 0.2; t += 60.0 / onsetBpm)
+                r.topOnsets.push_back ({ t, 1.0 });
+            return r;
+        };
+        auto openTake = [&] (TakeEditorPanel& p, double gridBpm, double fileBpm, const TempoMeasure::Result& t)
+        {
+            TakeEditorPanel::Take take;
+            take.temp = loopFile;
+            take.name = "punchy_drum_loop_88bpm";
+            take.grid.bpm = gridBpm;
+            take.grid.downbeatSec = 0.0;
+            take.grid.measured = gridBpm > 0.0;
+            take.takeBpm = gridBpm;
+            take.fileBpm = fileBpm;
+            take.tempo = t;
+            p.open (take);
+            for (int i = 0; i < 500 && ! p.peaksReadyForTest() && ! p.peaksFailedForTest(); ++i)
+            {
+                juce::Thread::sleep (10);
+                p.tick();
+            }
+            return p.peaksReadyForTest();
+        };
+        const auto strongAt88 = fakeTempo (88.0, 0.9, TempoMeasure::Level::high, 0.0, 88.0, 8.0);
+
+        // G1: AUTO-WARP, then Target BPM 116 (Warp to host): Send to takes is on at once and bakes the warp.
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.hostBpm = 116.0;
+            fk.wire (panel);
+            panel.onWarpHostBpm = [&fk] { return fk.hostBpm; };
+            check (openTake (panel, 88.0, 88.0, strongAt88), "G1: peaks ready");
+            const int placed = panel.autoWarpForTest();
+            panel.clickWarpToHostForTest();
+            const bool on = panel.applyEnabledForTest();
+            const auto hint = panel.resultTextForTest();
+            panel.clickApplyForTest();
+            const auto& w = fk.sent.warp;
+            const double s = w.size() >= 2 ? (double) (w.back().srcFrame - w.front().srcFrame) : 0.0;
+            const double d = w.size() >= 2 ? (double) (w.back().dstFrame - w.front().dstFrame) : 0.0;
+            const double ratio = d > 0.0 ? s / d : 0.0;
+            std::printf ("  G1: markers placed=%d moved=%d sendEnabled=%d (want 1) hint='%s' applyCalls=%d (want 1) warp=%d warpBpm=%.3f (want 116) src/dst=%.4f (want 1.3182)\n",
+                         placed, WarpMarkers::movedCount (panel.warpMarkersForTest()), (int) on, hint.toRawUTF8(), fk.applyCalls, (int) w.size(), fk.sent.warpBpm, ratio);
+            check (on, "G1: Send to takes enabled after AUTO-WARP + Target BPM 116");
+            check (hint != "Move a handle first", "G1: the hint no longer says Move a handle first while a warp is pending");
+            check (fk.applyCalls == 1 && ! w.empty() && std::abs (fk.sent.warpBpm - 116.0) < 0.01, "G1: Send to takes bakes the pending warp (no Apply warp step), tagged 116");
+            check (std::abs (ratio - 116.0 / 88.0) < 0.02 * (116.0 / 88.0), "G1: baked stretch ratio is 116/88 = 1.318 within 2%");
+        }
+        // G2: a fade or gain change alone marks the editor dirty.
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.wire (panel);
+            check (openTake (panel, 88.0, 88.0, strongAt88), "G2: peaks ready");
+            const bool offAtStart = ! panel.applyEnabledForTest();
+            const auto hintAtStart = panel.resultTextForTest();
+            panel.setLevelForTest (0.0, 0.0, 0.0, 3.0);
+            const bool on = panel.applyEnabledForTest();
+            const auto hint = panel.resultTextForTest();
+            panel.clickApplyForTest();
+            std::printf ("  G2: clean: sendEnabled=%d (want 0) hint='%s'; after +3 dB: sendEnabled=%d (want 1) hint='%s'; applyCalls=%d (want 1)\n",
+                         (int) ! offAtStart, hintAtStart.toRawUTF8(), (int) on, hint.toRawUTF8(), fk.applyCalls);
+            check (offAtStart && hintAtStart == "Move a handle first", "G2: a clean take keeps Send to takes off with the old hint");
+            check (on, "G2: a gain change enables Send to takes");
+            check (hint != "Move a handle first", "G2: the hint reflects the level change");
+            check (fk.applyCalls == 1, "G2: Send to takes sends the level edit");
+        }
+
+        // G3: AUTO-WARP on a loop whose file tempo is 88 and whose measurement says 130 (88 * 1.5) at 55%.
+        for (double target : { 116.0, 100.0 })
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.hostBpm = target;
+            fk.wire (panel);
+            panel.onWarpHostBpm = [&fk] { return fk.hostBpm; };
+            check (openTake (panel, 88.0, 88.0, fakeTempo (130.0, 0.55, TempoMeasure::Level::medium, 0.23, 88.0, 8.0)), "G3: peaks ready");
+            const int placed = panel.autoWarpForTest();
+            const double gridBpm = panel.gridForTest().bpm;
+            std::printf ("  G3: target %.0f: grid bpm after AUTO-WARP=%.3f (want 88 +-0.5) markers=%d\n", target, gridBpm, placed);
+            check (std::abs (gridBpm - 88.0) <= 0.5, "G3: Grid BPM stays 88 (the file tempo) against a 3:2 measurement, whatever the Target BPM");
+            check (placed >= 4 && std::abs (panel.lastAutoWarpForTest().bpm - 88.0) <= 0.5, "G3: markers are placed on the 88 grid");
+            if (target == 116.0 && placed >= 4)
+            {
+                const auto& m = panel.warpMarkersForTest();
+                const double ratio = (double) (m[m.size() - 2].srcFrame - m[1].srcFrame) / (double) (m[m.size() - 2].dstFrame - m[1].dstFrame);
+                std::printf ("  G3: src/dst over the tracked beats=%.4f (want 1.3182)\n", ratio);
+                check (std::abs (ratio - 116.0 / 88.0) < 0.02 * (116.0 / 88.0), "G3: stretch ratio 116/88 = 1.318 within 2%");
+            }
+        }
+        // G4: an octave of the file tempo (176) is anchored on the file tempo too.
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.wire (panel);
+            check (openTake (panel, 88.0, 88.0, fakeTempo (176.0, 0.8, TempoMeasure::Level::high, 0.0, 88.0, 8.0)), "G4: peaks ready");
+            panel.autoWarpForTest();
+            const double gridBpm = panel.gridForTest().bpm;
+            std::printf ("  G4: measured 176 vs file 88: grid bpm=%.3f (want 88 +-0.5)\n", gridBpm);
+            check (std::abs (gridBpm - 88.0) <= 0.5, "G4: octave of the file tempo is anchored on the file tempo");
+        }
+        // G5: a measurement that agrees with the file tempo is still taken (no over-reach), and with no file tempo the measurement stands.
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.wire (panel);
+            check (openTake (panel, 88.0, 88.0, fakeTempo (88.03, 0.9, TempoMeasure::Level::high, 0.0, 88.03, 8.0)), "G5: peaks ready");
+            panel.autoWarpForTest();
+            const double agree = panel.gridForTest().bpm;
+            TakeEditorPanel bare;
+            bare.setSize (900, 500);
+            Fakes fk2;
+            fk2.wire (bare);
+            check (openTake (bare, 0.0, 0.0, fakeTempo (130.0, 0.9, TempoMeasure::Level::high, 0.0, 130.0, 8.0)), "G5: peaks ready (no file tempo)");
+            bare.autoWarpForTest();
+            const double noFile = bare.gridForTest().bpm;
+            std::printf ("  G5: agreeing measurement grid=%.3f (want 88.03 +-0.02); no file tempo, measured 130: grid=%.3f (want 130 +-0.05)\n", agree, noFile);
+            check (std::abs (agree - 88.03) <= 0.02, "G5: a measurement that agrees with the file tempo is taken as measured");
+            check (std::abs (noFile - 130.0) <= 0.05, "G5: with no file tempo the measurement is taken as before");
+        }
+        // G6: below the pull threshold AUTO-WARP says so on screen instead of doing nothing.
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.wire (panel);
+            check (openTake (panel, 88.0, 88.0, fakeTempo (130.0, 0.2, TempoMeasure::Level::low, 0.23, 88.0, 8.0)), "G6: peaks ready");
+            const int placed = panel.autoWarpForTest();
+            const auto text = panel.resultTextForTest();
+            const double gridBpm = panel.gridForTest().bpm;
+            std::printf ("  G6: low confidence: markers=%d grid=%.3f (want 88) badge='%s'\n", placed, gridBpm, text.toRawUTF8());
+            check (std::abs (gridBpm - 88.0) <= 0.5, "G6: the file Grid BPM is kept at low confidence");
+            check (text.containsIgnoreCase ("auto-warp") && text.isNotEmpty(), "G6: an on-screen note says AUTO-WARP placed nothing and why");
+        }
+
+        // H (card link-take-editor-host-bpm-1215-r2): the HOST pill beside Target BPM, and the live warp ratio.
+        // H1: hosted at 116, HOST on by default: Target BPM is the host tempo (not the take's 130), live.
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.hostBpm = 116.0;
+            fk.wire (panel);
+            panel.onWarpHostBpm = [&fk] { return fk.hostBpm; };
+            check (openTake (panel, 130.0, 130.0, strongAt88), "H1: peaks ready");
+            const double at0 = panel.getFitBpmForTest();
+            const auto text0 = panel.tempoFieldTextForTest();
+            const bool pill0 = panel.hostPillOnForTest(), en0 = panel.hostPillEnabledForTest();
+            fk.hostBpm = 121.5;
+            panel.tick();
+            const double at1 = panel.getFitBpmForTest();
+            const auto text1 = panel.tempoFieldTextForTest();
+            std::printf ("  H1: host 116 -> Target %.2f '%s' (want 116.00) pill=%d enabled=%d (want 1 1); host 121.5 + tick -> Target %.2f '%s' (want 121.50)\n",
+                         at0, text0.toRawUTF8(), (int) pill0, (int) en0, at1, text1.toRawUTF8());
+            check (std::abs (at0 - 116.0) < 0.005 && text0 == "116.00", "H1: HOST on at open: Target BPM is the host tempo 116.00, not the hardcoded 130.00");
+            check (pill0 && en0, "H1: the HOST pill is on and enabled whenever hosted with a valid tempo");
+            check (std::abs (at1 - 121.5) < 0.005 && text1 == "121.50", "H1: HOST on tracks a host tempo change live");
+        }
+        // H2: typing a value turns HOST off and keeps the typed tempo; the pill turns it back on.
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.hostBpm = 116.0;
+            fk.wire (panel);
+            panel.onWarpHostBpm = [&fk] { return fk.hostBpm; };
+            check (openTake (panel, 130.0, 130.0, strongAt88), "H2: peaks ready");
+            panel.setFitBpmForTest ("100");
+            const bool pillAfterType = panel.hostPillOnForTest();
+            fk.hostBpm = 125.0;
+            panel.tick();
+            const double keeps = panel.getFitBpmForTest();
+            panel.clickHostPillForTest();
+            const double back = panel.getFitBpmForTest();
+            const bool pillBack = panel.hostPillOnForTest();
+            std::printf ("  H2: typed 100: pill=%d (want 0); host moves to 125: Target %.2f (want 100.00); click pill: Target %.2f pill=%d (want 125.00 1)\n",
+                         (int) pillAfterType, keeps, back, (int) pillBack);
+            check (! pillAfterType, "H2: typing a Target BPM turns HOST off");
+            check (std::abs (keeps - 100.0) < 0.005, "H2: with HOST off the typed value stays while the host tempo moves");
+            check (pillBack && std::abs (back - 125.0) < 0.005, "H2: clicking the pill turns HOST on and snaps Target BPM to the host tempo");
+        }
+        // H3: the HOST state is saved in the plugin state.
+        {
+            HotStepLinkProcessor a;
+            const bool def = a.getTakeHostFollow();
+            a.setTakeHostFollow (false);
+            juce::MemoryBlock mb;
+            a.getStateInformation (mb);
+            HotStepLinkProcessor b;
+            b.setStateInformation (mb.getData(), (int) mb.getSize());
+            const bool offBack = b.getTakeHostFollow();
+            b.setTakeHostFollow (true);
+            juce::MemoryBlock mb2;
+            b.getStateInformation (mb2);
+            HotStepLinkProcessor c;
+            c.setStateInformation (mb2.getData(), (int) mb2.getSize());
+            const bool onBack = c.getTakeHostFollow();
+            std::printf ("  H3: default=%d (want 1); off saved+reloaded=%d (want 0); on saved+reloaded=%d (want 1)\n", (int) def, (int) offBack, (int) onBack);
+            check (def, "H3: HOST defaults to on");
+            check (! offBack, "H3: HOST off survives a save and reload");
+            check (onBack, "H3: HOST on survives a save and reload");
+        }
+        // H4: with WARP active the preview ratio Target BPM / Grid BPM follows any Target or host tempo change at once.
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.hostBpm = 116.0;
+            fk.wire (panel);
+            panel.onWarpHostBpm = [&fk] { return fk.hostBpm; };
+            check (openTake (panel, 130.0, 130.0, strongAt88), "H4: peaks ready");
+            panel.setWarpForTest (true);
+            panel.tick();
+            const double r0 = panel.warpRatioForTest();
+            const auto t0 = panel.warpRatioTextForTest();
+            fk.hostBpm = 130.0;
+            panel.tick();
+            const double r1 = panel.warpRatioForTest();
+            panel.setFitBpmForTest ("104");
+            const double r2 = panel.warpRatioForTest();
+            const auto t2 = panel.warpRatioTextForTest();
+            panel.setWarpForTest (false);
+            panel.tick();
+            const auto tOff = panel.warpRatioTextForTest();
+            std::printf ("  H4: host 116 grid 130: ratio %.4f '%s' (want 0.8923); host 130: %.4f (want 1.0000); typed 104: %.4f '%s' (want 0.8000); WARP off text '%s' (want empty)\n",
+                         r0, t0.toRawUTF8(), r1, r2, t2.toRawUTF8(), tOff.toRawUTF8());
+            check (std::abs (r0 - 116.0 / 130.0) < 0.0005 && t0.contains ("0.892"), "H4: ratio is Target 116 / Grid 130 = 0.892 while WARP is on");
+            check (std::abs (r1 - 1.0) < 0.0005, "H4: a host tempo change updates the ratio at once (130/130 = 1.000)");
+            check (std::abs (r2 - 0.8) < 0.0005 && t2.contains ("0.800"), "H4: a typed Target BPM updates the ratio at once (104/130 = 0.800)");
+            check (tOff.isEmpty(), "H4: no ratio text while WARP is off");
+        }
+        // H5: no host tempo (Standalone, or the host gives none): the pill cannot act, the take's tempo is kept.
+        {
+            TakeEditorPanel panel;
+            panel.setSize (900, 500);
+            Fakes fk;
+            fk.hostBpm = 0.0;
+            fk.wire (panel);
+            panel.onWarpHostBpm = [&fk] { return fk.hostBpm; };
+            check (openTake (panel, 130.0, 130.0, strongAt88), "H5: peaks ready");
+            const bool en = panel.hostPillEnabledForTest();
+            const double fit = panel.getFitBpmForTest();
+            std::printf ("  H5: no host tempo: pill enabled=%d (want 0), Target %.2f (want 130.00)\n", (int) en, fit);
+            check (! en, "H5: the HOST pill is disabled without a host tempo");
+            check (std::abs (fit - 130.0) < 0.005, "H5: without a host tempo the take's tempo is the Target BPM as before");
+        }
+    }
+
+    // Opt-in screenshots of the take editor (HSLINK_SHOT_DIR = an existing folder): HOST on at 116, HOST off with a typed
+    // tempo, and no host tempo. Never part of a normal run.
+    {
+        const auto shotDir = juce::SystemStats::getEnvironmentVariable ("HSLINK_SHOT_DIR", {});
+        if (shotDir.isNotEmpty() && juce::File (shotDir).isDirectory())
+        {
+            struct Shot { const char* name; double host; const char* typed; };
+            const Shot shots[] = { { "host_on_116.png", 116.0, nullptr }, { "host_off_typed_100.png", 116.0, "100" }, { "no_host.png", 0.0, nullptr } };
+            for (const auto& sh : shots)
+            {
+                HslinkLook look; // the plugin's own look, so a lit pill shows as it does in the editor
+                TakeEditorPanel panel;
+                panel.setLookAndFeel (&look);
+                panel.setSize (1182, 640);
+                Fakes fk;
+                fk.hostBpm = sh.host;
+                fk.wire (panel);
+                panel.onWarpHostBpm = [&fk] { return fk.hostBpm; };
+                openAndWait (panel, wavFile, 130.0);
+                panel.setWarpForTest (true);
+                if (sh.typed != nullptr)
+                    panel.setFitBpmForTest (sh.typed);
+                panel.tick();
+                const auto img = panel.createComponentSnapshot (panel.getLocalBounds(), true, 1.0f);
+                const auto out = juce::File (shotDir).getChildFile (sh.name);
+                out.deleteFile();
+                juce::FileOutputStream os (out);
+                juce::PNGImageFormat png;
+                const bool ok = os.openedOk() && png.writeImageToStream (img, os);
+                std::printf ("shot %s: %dx%d ok=%d\n", sh.name, img.getWidth(), img.getHeight(), (int) ok);
+                panel.setLookAndFeel (nullptr);
+            }
+        }
+    }
+
     root.deleteRecursively();
     std::printf ("\n%d passed, %d failed\n", passes, failures);
     return failures == 0 ? 0 : 1;

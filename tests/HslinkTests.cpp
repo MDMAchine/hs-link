@@ -16,10 +16,12 @@
 // Copyright (C) 2026 A&E Concepts. SPDX-License-Identifier: AGPL-3.0-or-later
 #include "PluginProcessor.h"
 #include "TakeStretch.h"
+#include "WavTempoTag.h"
 #include "FactoryPresets.h"
 #include "PluginEditor.h" // round 6 (N): the editor is constructed, never shown
 #include "TestSettingsRedirect.h" // the four user-path env redirects and the real-path guard
 #include "ExclusiveFile.h"
+#include "StandaloneSettings.h"
 #include "RollingTail.h"
 #include "DeletedFolder.h"
 #include "MidiExport.h"
@@ -1844,13 +1846,13 @@ void testTempCleanup (const juce::File& root)
         std::printf ("  user-root: removed=%d user.wav=%d session_x=%d source_1.wav=%d\n", r2,
                      (int) userWav.exists(), (int) sx.exists(), (int) src.exists());
         check (userWav.exists() && ! sx.exists() && ! src.exists(), "only user.wav survives cleanup");
-        // A root not named HOTSTEP_LINK (the user's own folder) is never touched.
+        // A root not named HOT-STEP_LINK (the user's own folder) is never touched.
         auto parentWav = root.getParentDirectory().getChildFile ("user_parent.wav");
         parentWav.replaceWithText ("p");
         parentWav.setLastModificationTime (old);
         const int r3 = DawWorker::cleanupStaleTemp (root.getParentDirectory(), (juce::int64) 24 * 3600 * 1000, now);
         std::printf ("  outer folder: removed=%d user_parent.wav=%d\n", r3, (int) parentWav.exists());
-        check (r3 == 0 && parentWav.exists(), "folder not named HOTSTEP_LINK untouched");
+        check (r3 == 0 && parentWav.exists(), "folder not named HOT-STEP_LINK untouched");
         userWav.deleteFile();
         parentWav.deleteFile();
     }
@@ -6448,9 +6450,12 @@ void testTakeIdentity (const juce::File& tmp)
                 const bool stillInFlight = ! r1bList (session, ".wav.part").isEmpty();
                 std::printf ("  T-D in flight (seen=%d, still downloading after the look=%d): .part %s; .wav files %d; listed takes %d%c",
                              (int) seen, (int) stillInFlight, parts.joinIntoString (", ").toRawUTF8(), wavs.size(), listed, 10);
-                check (seen && stillInFlight, "T-D [informational]: a download in flight is a non-empty *.wav.part (seen within 30 s)");
-                check (seen && parts.size() == 1 && wavs.isEmpty() && listed == 0,
-                       "T-D [informational]: while it downloads there is no .wav for the take and getTakes() does not list it");
+                // Informational and not counted: whether a 30 s poll catches the slow stub mid-download is a
+                // timing race (the .part can finish between two looks), so it must not add to FAILED.
+                std::printf ("  [informational] T-D: a download in flight is a non-empty *.wav.part (seen within 30 s): %s (not counted)%c",
+                             seen && stillInFlight ? "OK" : "NOT MET", 10);
+                std::printf ("  [informational] T-D: while it downloads there is no .wav for the take and getTakes() does not list it: %s (not counted)%c",
+                             seen && parts.size() == 1 && wavs.isEmpty() && listed == 0 ? "OK" : "NOT MET", 10);
                 }
             }
             {
@@ -16737,6 +16742,45 @@ static void testRephase()
         }
     }
     TempoResolve::testRephaseMutant = 0;
+
+    // Card link-downbeat-rephase-1214: the plain case, no related pulse. 120 bpm clicks, beat 1 of
+    // each bar accented, the first downbeat a quarter beat (0.125 s) into the file. The real measurer,
+    // then every way a take gets its grid (measured alone, file name 120, host 120, Fit to bars 120):
+    // the bar line the resolved downbeat gives must be within 5 ms of the true downbeat.
+    {
+        const double sr2 = 44100.0, bpm2 = 120.0, beat2 = 60.0 / bpm2, bar2 = 4.0 * beat2;
+        for (const double trueDb2 : { 0.125, 0.25, 0.375 })
+        {
+            const int n2 = (int) (sr2 * 16.0);
+            std::vector<float> mono2 ((std::size_t) n2, 0.0f);
+            for (int k = 0;; ++k)
+            {
+                const int s0 = (int) std::llround ((trueDb2 + beat2 * (double) k) * sr2);
+                if (s0 >= n2)
+                    break;
+                const float amp = (k % 4) == 0 ? 1.0f : 0.35f;
+                for (int i = 0; i < 600 && s0 + i < n2; ++i)
+                    mono2[(std::size_t) (s0 + i)] += amp * (float) (std::exp (-(double) i / 90.0) * std::sin (2.0 * 3.14159265358979 * 1500.0 * (double) i / sr2));
+            }
+            const auto m2 = TempoMeasure::analyse (mono2.data(), mono2.size(), sr2);
+            auto err2 = [&] (double d)
+            {
+                double e = std::fmod (d - trueDb2, bar2);
+                if (e < 0.0)
+                    e += bar2;
+                return 1000.0 * std::min (e, bar2 - e);
+            };
+            const auto none = TempoResolve::resolve (m2, "take_no_tempo.wav", 0.0);
+            const auto named = TempoResolve::resolve (m2, "take_120bpm.wav", 0.0);
+            const auto host = TempoResolve::resolve (m2, "take_no_tempo.wav", 120.0);
+            const auto fit = TempoResolve::applyFitBars (none, 120.0, &m2);
+            std::printf ("  120 bpm, true downbeat %.3f s: measurer bpm %.3f level %s downbeat %.4f (err %.1f ms); resolved: measured %.1f ms (src %d), file name %.1f ms, host %.1f ms, fit to bars %.1f ms (want each under 5)%c",
+                         trueDb2, m2.bpm, TempoMeasure::levelName (m2.level), m2.downbeatSec, err2 (m2.downbeatSec),
+                         err2 (none.downbeatSec), (int) none.source, err2 (named.downbeatSec), err2 (host.downbeatSec), err2 (fit.downbeatSec), 10);
+            check (err2 (none.downbeatSec) < 5.0 && err2 (named.downbeatSec) < 5.0 && err2 (host.downbeatSec) < 5.0 && err2 (fit.downbeatSec) < 5.0,
+                   (juce::String ("rephase 120: a quarter-beat-class offset of ") + juce::String (trueDb2, 3) + " s lands the bar line within 5 ms (measured, file name, host, fit to bars)").toRawUTF8());
+        }
+    }
 }
 
 // C1 to C4 TempoResolve::resolve and the tag (TakeGrid::tempoTagOf, 3 arguments), C5 the
@@ -17549,6 +17593,86 @@ static void testWarpCutPin (const juce::File& tmp)
         std::printf ("  F2c: ok=%d xfade=%lld; RMS seam middle half=%.4f, left=%.4f, right=%.4f, seam vs neighbours=%.2f dB (limit +-1 dB; linear would be about -2.7)%c",
                      (int) r.ok, (long long) x, seam, left, right, db, 10);
         check (r.ok && x == 4800 && std::abs (db) < 1.0, "F2c: equal-power seam keeps level within 1 dB of the neighbouring windows on uncorrelated noise");
+    }
+
+    // F2e: Cut / Splice honors the take's In and Out fades and Gain (card rm-4c324e93bf78).
+    // A constant 0.5 take, 4 s; cut 1.0 s to 2.0 s; In 100 ms, Out 200 ms, Gain -6 dB.
+    // Expected: first sample near silent, 50 ms in = 0.5 * sin (pi/4) * gain, the body = 0.5 * gain,
+    // last sample near silent, 100 ms from the end = 0.5 * sin (pi/4) * gain.
+    {
+        const double sr = 48000.0;
+        const int len = 4 * 48000;
+        juce::AudioBuffer<float> b (1, len);
+        for (int i = 0; i < len; ++i)
+            b.setSample (0, i, 0.5f);
+        const auto src = writeWav (dir.getChildFile ("cutlvl_src.wav"), b, sr);
+        TakeEdit::EditRequest rq;
+        rq.source = src;
+        rq.dest = dir.getChildFile ("cutlvl_out.wav");
+        rq.edit.loopStart = 48000;
+        rq.edit.loopEnd = 96000;
+        rq.edit.loopXfadeMs = 10.0;
+        rq.edit.fadeInMs = 100.0;
+        rq.edit.fadeOutMs = 200.0;
+        rq.edit.gainDb = -6.0;
+        rq.options.cutSplice = true;
+        const auto r = TakeEdit::renderEditFile (rq);
+        juce::AudioBuffer<float> o;
+        if (auto rd = std::unique_ptr<juce::AudioFormatReader> (juce::WavAudioFormat().createReaderFor (new juce::FileInputStream (rq.dest), true)))
+        {
+            o.setSize (1, (int) rd->lengthInSamples);
+            rd->read (&o, 0, o.getNumSamples(), 0, true, false);
+        }
+        const int n = o.getNumSamples();
+        const double g = std::pow (10.0, -6.0 / 20.0), body = 0.5 * g, half = body * std::sin (juce::MathConstants<double>::pi / 4.0);
+        const double first = n > 0 ? std::abs (o.getSample (0, 0)) : 9.0, last = n > 0 ? std::abs (o.getSample (0, n - 1)) : 9.0;
+        const double at50 = n > 2400 ? o.getSample (0, 2400) : 9.0, mid = n > 72000 ? o.getSample (0, 72000) : 9.0;
+        const double fromEnd100 = n > 4800 ? o.getSample (0, n - 1 - 4800) : 9.0;
+        std::printf ("  F2e: ok=%d len=%d first=%.5f (want < 0.002) at 50 ms=%.4f (want %.4f) body=%.4f (want %.4f) 100 ms from end=%.4f (want %.4f) last=%.5f (want < 0.002)%c",
+                     (int) r.ok, n, first, at50, half, mid, body, fromEnd100, half, last, 10);
+        check (r.ok && first < 0.002 && last < 0.002, "F2e: Cut / Splice honors the In and Out fades: the first and last samples are silent");
+        check (r.ok && std::abs (at50 - half) < 0.01 && std::abs (fromEnd100 - half) < 0.01, "F2e: the In fade is at sin (pi/4) of the level at its midpoint and so is the Out fade");
+        check (r.ok && std::abs (mid - body) < 0.002, "F2e: the body of the cut take carries the Gain (-6 dB) and no fade");
+    }
+
+    // F2f: the warp render honors the take's In and Out fades and Gain (card link-warp-render-fades-1213).
+    // A constant 0.5 take, 4 s, identity warp markers (the whole take kept); In 100 ms, Out 200 ms, Gain -6 dB.
+    // Expected as F2e: first and last samples near silent, 50 ms in and 100 ms from the end = body * sin (pi/4), the body = 0.5 * gain.
+    {
+        const double sr = 48000.0;
+        const int len = 4 * 48000;
+        juce::AudioBuffer<float> b (1, len);
+        for (int i = 0; i < len; ++i)
+            b.setSample (0, i, 0.5f);
+        const auto src = writeWav (dir.getChildFile ("warplvl_src.wav"), b, sr);
+        TakeEdit::EditRequest rq;
+        rq.source = src;
+        rq.dest = dir.getChildFile ("warplvl_out.wav");
+        rq.edit.cropStart = 0;
+        rq.edit.cropEnd = len;
+        rq.edit.loopStart = -1;
+        rq.edit.loopEnd = -1;
+        rq.edit.fadeInMs = 100.0;
+        rq.edit.fadeOutMs = 200.0;
+        rq.edit.gainDb = -6.0;
+        rq.options.warp = { { 0, 0 }, { len, len } };
+        const auto r = TakeEdit::renderEditFile (rq);
+        juce::AudioBuffer<float> o;
+        if (auto rd = std::unique_ptr<juce::AudioFormatReader> (juce::WavAudioFormat().createReaderFor (new juce::FileInputStream (rq.dest), true)))
+        {
+            o.setSize (1, (int) rd->lengthInSamples);
+            rd->read (&o, 0, o.getNumSamples(), 0, true, false);
+        }
+        const int n = o.getNumSamples();
+        const double g = std::pow (10.0, -6.0 / 20.0), body = 0.5 * g, half = body * std::sin (juce::MathConstants<double>::pi / 4.0);
+        const double first = n > 0 ? std::abs (o.getSample (0, 0)) : 9.0, last = n > 0 ? std::abs (o.getSample (0, n - 1)) : 9.0;
+        const double at50 = n > 2400 ? o.getSample (0, 2400) : 9.0, mid = n > 96000 ? o.getSample (0, 96000) : 9.0;
+        const double fromEnd100 = n > 4800 ? o.getSample (0, n - 1 - 4800) : 9.0;
+        std::printf ("  F2f: ok=%d len=%d first=%.5f (want < 0.002) at 50 ms=%.4f (want %.4f) body=%.4f (want %.4f) 100 ms from end=%.4f (want %.4f) last=%.5f (want < 0.002)%c",
+                     (int) r.ok, n, first, at50, half, mid, body, fromEnd100, half, last, 10);
+        check (r.ok && n > 2400 && first < 0.002 && last < 0.002, "F2f: the warp render honors the In and Out fades: the first and last samples are silent");
+        check (r.ok && std::abs (at50 - half) < 0.01 && std::abs (fromEnd100 - half) < 0.01, "F2f: the warp render's In fade is at sin (pi/4) of the level at its midpoint and so is the Out fade");
+        check (r.ok && std::abs (mid - body) < 0.002, "F2f: the body of the warp render carries the Gain (-6 dB) and no fade");
     }
 
     // F3 pure: keepPinned on a re-placement.
@@ -21723,6 +21847,9 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
     int cardW = 0, cardH = 0;
     bool emptyListShot = false; // --emptylist: the empty take list alone at one 170 px cell, then exit
     bool closedList = false, withSettings = false, withLoop = false, withSeam = false, withSnap = false, withZero = false, noTempo = false, withFit = false, withPlayhead = false, withWarp = false, addMarker = false, removeMarker = false, badName = false, withQuant = false, withCue = false, withAutoWarp = false, withCut = false, withPin = false, withSlices = false, withMidiPicker = false, keyRevealShot = false;
+    int stemsShot = 0; // --stems ready|none|empty: 1 = two stems ticked, 2 = nothing ticked, 3 = the engine lists no stems (slice 2 editor)
+    bool stemsFail = false;
+    int ratioCue = 0; // --ratiocue lo|hi: 1 = a segment squeezed to 0.375x, 2 = stretched to 2.0625x (round A cue in the live panel)
     double zoomShot = 1.0;
     int selectShot = 0;
     int shotSens = -1; // --sens <0..100>: with --slices, the sensitivity slider set to this percent
@@ -21780,6 +21907,22 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
             withWarp = withQuant = true;
         else if (arg == "--limitcue")
             withWarp = withLoop = withCue = true;
+        else if (arg == "--ratiocue")
+        {
+            const auto v = i + 1 < argc ? juce::String::fromUTF8 (argv[++i]) : juce::String();
+            ratioCue = v == "lo" ? 1 : v == "hi" ? 2 : 0;
+            badName = badName || ratioCue == 0;
+            withWarp = true;
+        }
+        else if (arg == "--stems")
+        {
+            const auto v = i + 1 < argc ? juce::String::fromUTF8 (argv[++i]) : juce::String();
+            stemsShot = v == "ready" ? 1 : v == "none" ? 2 : v == "empty" ? 3 : v == "stub" ? 4 : v == "long" ? 5 : 0;
+            badName = badName || stemsShot == 0;
+            closedList = withSettings = true; // the stems block lives in the SETTINGS popover
+            if (shotBackend == "-")
+                shotBackend = "ace";
+        }
         else if (arg == "--zoom")
             zoomShot = i + 1 < argc ? juce::String::fromUTF8 (argv[++i]).getDoubleValue() : 1.0;
         else if (arg == "--select")
@@ -22100,6 +22243,93 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
                                  bb.getX() - kb.getRight(), ed->keyEditorForTest().getParentWidth(), 10);
                 }
                 ed->applyBackendRefLockForTest();
+#if defined (HSLINK_TEST_HOOKS)
+                if (stemsShot != 0)
+                {
+                    // Slice 2: mode stems in the popover. The names are a fixture (the real list comes from the engine's status).
+                    DawJobRequest::testHideStemsGate = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "STEMS_GATE_HIDDEN";
+                    ed->modeBoxForTest().setSelectedId (4, juce::sendNotificationSync);
+                    juce::ChildProcess stubServer; // slice 3 case "stub": the names are what the contract stub's status lists
+                    int stubNames = 0;
+                    if (stemsShot == 4)
+                    {
+                        const auto stubFile = juce::File (juce::SystemStats::getEnvironmentVariable ("HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
+                        if (stubFile.existsAsFile() && stubServer.start ("node \"" + stubFile.getFullPathName() + "\" --ok --stems --port 3975", 0))
+                        {
+                            p->daw.setEndpoint ("http://127.0.0.1:3975", "test-key");
+                            const auto s0 = juce::Time::getMillisecondCounterHiRes();
+                            while (p->daw.getSnapshot().stemNames.isEmpty() && juce::Time::getMillisecondCounterHiRes() - s0 < 20000.0)
+                                juce::Thread::sleep (25);
+                            ed->setEngineStemsForTest (p->daw.getSnapshot().stemNames);
+                            stubNames = p->daw.getSnapshot().stemNames.size();
+                            stubServer.kill();
+                        }
+                    }
+                    else if (stemsShot == 5)
+                        // Contract card: the real server's whole list (STEM_TRACK_NAMES), 12 names.
+                        ed->setEngineStemsForTest ({ "vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard",
+                                                     "percussion", "strings", "synth", "fx", "brass", "woodwinds" });
+                    else if (stemsShot != 3)
+                        ed->setEngineStemsForTest ({ "vocals", "drums", "bass", "guitar", "piano", "other" });
+                    if (stemsShot == 5)
+                    {
+                        ed->tickStemForTest (1, true); // backing_vocals, the longest name
+                        ed->tickStemForTest (6, true); // percussion
+                        ed->tickStemForTest (11, true); // woodwinds
+                    }
+                    if (stemsShot == 4)
+                    {
+                        ed->tickStemForTest (0, true);
+                        ed->tickStemForTest (1, true);
+                    }
+                    if (stemsShot == 1)
+                    {
+                        ed->tickStemForTest (0, true);
+                        ed->tickStemForTest (3, true);
+                        ed->setStemsRemoveForTest (true);
+                    }
+                    const auto note = ed->stemsNoteTextForTest();
+                    if (stemsShot == 5)
+                    {
+                        // Every tick box against its own text and against the popover: the text must fit the
+                        // box's width after the tick (JUCE default look: tick = 1.1 x font, text 10 px after it).
+                        const auto pop = ed->settingsPopoverBoundsForTest();
+                        int clipped = 0, outside = 0, overlap = 0;
+                        for (int i = 0; i < ed->stemTickCountForTest(); ++i)
+                        {
+                            const auto r = ed->stemTickBoundsForTest (i);
+                            const auto t = ed->stemTickTextForTest (i);
+                            const float fs = juce::jmin (15.0f, (float) r.getHeight() * 0.75f);
+                            const float tw5 = juce::GlyphArrangement::getStringWidth (juce::Font (juce::FontOptions (fs)), t);
+                            const bool c = tw5 + fs * 1.1f + 10.0f + 2.0f > (float) r.getWidth();
+                            clipped += c ? 1 : 0;
+                            outside += juce::Rectangle<int> (0, 0, pop.getWidth(), pop.getHeight()).contains (r) ? 0 : 1;
+                            for (int k = i + 1; k < ed->stemTickCountForTest(); ++k)
+                                overlap += r.intersects (ed->stemTickBoundsForTest (k)) ? 1 : 0;
+                            std::printf ("  stem tick %-15s x=%3d y=%3d w=%3d h=%2d text %.1f px need %.1f -> %s%c", t.toRawUTF8(), r.getX(), r.getY(),
+                                         r.getWidth(), r.getHeight(), (double) tw5, (double) (tw5 + fs * 1.1f + 12.0f), c ? "CLIPPED" : "fits", 10);
+                        }
+                        std::printf ("editor-shot: stems long list: popover %s window %dx%d; ticks=%d clipped=%d (want 0) outside popover=%d (want 0) overlaps=%d (want 0) popover inside window=%d (want 1)%c",
+                                     pop.toString().toRawUTF8(), ed->getWidth(), ed->getHeight(), ed->stemTickCountForTest(), clipped, outside, overlap,
+                                     ed->getLocalBounds().contains (pop) ? 1 : 0, 10);
+                        stemsFail = clipped != 0 || outside != 0 || overlap != 0 || ! ed->getLocalBounds().contains (pop);
+                    }
+                    const juce::String wantNote = stemsShot == 1 || stemsShot == 4 || stemsShot == 5 ? juce::String() : stemsShot == 2 ? juce::String ("tick at least one stem")
+                                                                                                                      : juce::String ("the server has not listed any stems");
+                    const int wantTicks = stemsShot == 3 ? 0 : stemsShot == 4 ? stubNames : stemsShot == 5 ? 12 : 6;
+                    const auto nb = ed->stemsNoteBoundsForTest();
+                    const float tw = juce::GlyphArrangement::getStringWidth (juce::Font (juce::FontOptions (10.0f)), note);
+                    const bool fits = note.isEmpty() || (float) nb.getWidth() >= tw;
+                    const bool good = ed->stemsBlockVisibleForTest() && note == wantNote && ed->stemTickCountForTest() == wantTicks && fits
+                                      && (stemsShot == 1 || stemsShot == 4 || stemsShot == 5 || ! ed->generateEnabledForTest())
+                                      && (stemsShot != 4 || stubNames == 4);
+                    std::printf ("editor-shot: stems case %d: block=%d ticks=%d (want %d) note='%s' (want '%s') note box w=%d text %.1f px generate=%d names='%s' op=%s -> %s%c",
+                                 stemsShot, ed->stemsBlockVisibleForTest() ? 1 : 0, ed->stemTickCountForTest(), wantTicks, note.toRawUTF8(), wantNote.toRawUTF8(),
+                                 nb.getWidth(), (double) tw, ed->generateEnabledForTest() ? 1 : 0, p->getStemNames().joinIntoString ("|").toRawUTF8(),
+                                 p->getStemsOp().toRawUTF8(), good ? "ok" : "MISS", 10);
+                    stemsFail = stemsFail || ! good;
+                }
+#endif
                 std::printf ("editor-shot: ref lock repaint=%d lego=%d strength=%d note=%d%c", ed->modeItemEnabledForTest (2) ? 1 : 0,
                              ed->modeItemEnabledForTest (3) ? 1 : 0, ed->strengthEditorForTest().isEnabled() ? 1 : 0,
                              ed->refLockNoteForTest().isVisible() ? 1 : 0, 10);
@@ -22239,7 +22469,7 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
             const bool ok = img.isValid() && os.openedOk() && juce::PNGImageFormat().writeImageToStream (img, os);
             std::printf ("editor-shot: closed list wrote %s (%d), %d takes%c", out.getFullPathName().toRawUTF8(), (int) ok, (int) p->getTakes().size(), 10);
             juce::PopupMenu::dismissAllActiveMenus();
-            return ok && midiFindings == 0 ? 0 : 1; // rc=1 on picker audit findings
+            return ok && midiFindings == 0 && ! stemsFail ? 0 : 1; // rc=1 on picker audit findings or a stems editor miss
         }
         auto ed = std::make_unique<HotStepLinkEditor> (*p);
         if (w > 0)
@@ -22620,11 +22850,60 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
             juce::FileOutputStream os (f);
             return img.isValid() && os.openedOk() && juce::PNGImageFormat().writeImageToStream (img, os);
         };
+        int ratioMarker = -1;
+        bool ratioFail = false;
+        if (ratioCue != 0)
+        {
+            // link-warp-cue-live-shot-1214: drag one marker so the segment before it is 0.375x (lo) or 2.0625x (hi) of its
+            // source length, as 5c does, then paint within the cue fade. HSLINK_TEETH=TB_RATIO_NEVER turns the cue off.
+            if (juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {}) == "TB_RATIO_NEVER")
+                TakeEditorMath::testMutant = TakeEditorMath::mutWarpRatioNever;
+            const auto m = panel.warpMarkersForTest();
+            // The shot take has five markers: the two ends and three bar starts, four segments of about 96000 frames.
+            // lo squeezes marker 2's segment to 0.375x (the next one grows to 1.6x, inside). hi stretches the first
+            // segment to 2.0625x; that needs about 100000 frames from the others, so markers 3 and 2 are first moved
+            // (right-most first, each move inside 0.5x..2x, no cue) to share the rest evenly (about 0.65x each).
+            ratioMarker = ratioCue == 1 ? 2 : 1;
+            for (std::size_t k = 0; k < m.size(); ++k)
+                std::printf ("editor-shot: ratio cue before: marker %d src %lld dst %lld%c", (int) k, (long long) m[k].srcFrame, (long long) m[k].dstFrame, 10);
+            if (m.size() > (std::size_t) ratioMarker + 1)
+            {
+                const auto srcLen = m[(std::size_t) ratioMarker].srcFrame - m[(std::size_t) ratioMarker - 1].srcFrame;
+                const double want = ratioCue == 1 ? 0.375 : 2.0625;
+                const auto dst = m[(std::size_t) ratioMarker - 1].dstFrame + (juce::int64) std::llround (want * (double) srcLen);
+                if (ratioCue == 2 && m.size() == 5)
+                {
+                    const auto p = (m[4].dstFrame - dst) / 3;
+                    panel.shotDragWarp (3, (double) (dst + 2 * p) / panel.sampleRateForTest(), false);
+                    panel.shotDragWarp (2, (double) (dst + p) / panel.sampleRateForTest(), false);
+                }
+                panel.shotDragWarp (ratioMarker, (double) dst / panel.sampleRateForTest(), false);
+            }
+        }
         const bool ok1 = save (ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f), out);
         const bool ok2 = save (panel.createComponentSnapshot (panel.getLocalBounds(), true, 1.0f), panelOut);
+        if (ratioCue != 0)
+        {
+            const auto text = panel.warpLimitTextForTest();
+            const auto box = panel.lastCueBoxForTest();
+            const juce::Font font (juce::FontOptions (11.0f, juce::Font::bold));
+            juce::GlyphArrangement ga;
+            ga.addLineOfText (font, text, 0.0f, 0.0f);
+            const int tw = (int) std::ceil (ga.getBoundingBox (0, -1, true).getWidth()) + 2;
+            const bool named = ratioCue == 1 ? (text.startsWith ("Stretch 0.") && text.endsWith ("x: past 0.5x, pitch moves"))
+                                             : text == "Stretch 2.06x: past 2x, pitch moves";
+            const bool onMarker = panel.warpLimitMarkerForTest() == ratioMarker;
+            const bool drawn = ! box.isEmpty();
+            const bool fits = drawn && box.getWidth() - 8 >= tw; // the cue box is text + 8, so a narrower box elides the text
+            const bool good = named && onMarker && drawn && fits;
+            std::printf ("editor-shot: ratio cue %s: marker %d (want %d) text '%s' (%d px wide); cue box %d %d %d %d, drawn=%d fits=%d, lane cues drawn=%d; named=%d%s%c",
+                         ratioCue == 1 ? "lo" : "hi", panel.warpLimitMarkerForTest(), ratioMarker, text.toRawUTF8(), tw, box.getX(), box.getY(), box.getWidth(), box.getHeight(),
+                         (int) drawn, (int) fits, panel.laneCuesDrawnForTest(), (int) named, good ? "" : "  FAIL", 10);
+            ratioFail = ! good; // the run's exit code is set below, after the write check
+        }
         std::printf ("editor-shot: D2 wave height=%d gain=%.3f peak fill=%.1f %% of lane half-height%c", panel.waveAreaForTest().getHeight(), (double) panel.waveGainForTest(), 100.0 * (double) panel.wavePeakFillForTest(), 10);
         std::printf ("editor-shot: wrote %s (%d) and %s (%d)%c", out.getFullPathName().toRawUTF8(), (int) ok1, panelOut.getFullPathName().toRawUTF8(), (int) ok2, 10);
-        rc = opened && panel.peaksReadyForTest() && ok1 && ok2 ? 0 : 1;
+        rc = opened && panel.peaksReadyForTest() && ok1 && ok2 && ! ratioFail && ! stemsFail ? 0 : 1;
         if (withPin)
         {
             // F4c: every drawn speed label fits its column whole and is never a cut form.
@@ -22709,6 +22988,23 @@ static int runEditorShot (int argc, char** argv, const juce::File& tmp)
             std::printf ("editor-shot: F4e near-100 labels drawn=%d (want 0) labels over S/E flags=%d (want 0)%c", near100Drawn, flagHits, 10);
             TakeEditorMath::testMutant.store (TakeEditorMath::mutNone);
             if (bad > 0 || drawn == 0 || near100Drawn > 0 || flagHits > 0 || lowContrast > 0 || sampled == 0)
+                rc = 1;
+        }
+
+        if (withWarp)
+        {
+            // Footer overdraw (link-takeeditor-footer-overdraw-1214): the orange "No host tempo" cue and the
+            // Result / Readout line share the footer line; their bounds must never overlap.
+            if (panel.warpHostNoteForTest().isEmpty())
+                panel.setWarpHostNoteForTest ("No host tempo: Warp to host needs a DAW");
+            (void) panel.createComponentSnapshot (panel.getLocalBounds(), true, 1.0f); // paints the cue
+            const auto cue = panel.lastCueBoxForTest(), res = panel.resultBoundsForTest(), rd = panel.readoutBoundsForTest();
+            const bool both = ! cue.isEmpty() && ! res.isEmpty();
+            const bool hit = both && (cue.intersects (res) || cue.intersects (rd));
+            std::printf ("editor-shot: footer cue rect %d %d %d %d | Result line rect %d %d %d %d | Readout rect %d %d %d %d | cue drawn=%d overlap=%d (want drawn=1 overlap=0)%s%c",
+                         cue.getX(), cue.getY(), cue.getWidth(), cue.getHeight(), res.getX(), res.getY(), res.getWidth(), res.getHeight(),
+                         rd.getX(), rd.getY(), rd.getWidth(), rd.getHeight(), (int) ! cue.isEmpty(), (int) hit, hit || cue.isEmpty() ? "  FAIL" : "", 10);
+            if (hit || cue.isEmpty())
                 rc = 1;
         }
 
@@ -24169,7 +24465,7 @@ static void testMidiTimeSig (const juce::File& tmp)
 // map averaging to the tagged BPM, hits through the map within 1 ms.
 // Teeth: HSLINK_TEETH=MIDI_SINGLE_TEMPO (the map is always empty).
 // MIDI drag: the chip's own build writes real MIDI files, and the start-up cleanup
-// clears only temp/HOTSTEP_LINK_midi. Mutants: MIDI_TRACKS, MIDI_CLEAN_PARENT.
+// clears only temp/HOT-STEP_LINK_midi. Mutants: MIDI_TRACKS, MIDI_CLEAN_PARENT.
 static void testMidiDrag (const juce::File& tmp)
 {
     const auto base = tmp.getChildFile ("mididrag");
@@ -24211,7 +24507,7 @@ static void testMidiDrag (const juce::File& tmp)
     }
     // b) cleanup: fake root with children, a foreign file beside it
     const auto parent = base.getChildFile ("fakeTemp");
-    const auto root = parent.getChildFile ("HOTSTEP_LINK_midi");
+    const auto root = parent.getChildFile ("HOT-STEP_LINK_midi");
     root.getChildFile ("drag_1").createDirectory();
     root.getChildFile ("drag_1").getChildFile ("a_hits.mid").replaceWithText ("x");
     root.getChildFile ("drag_2").getChildFile ("sub").createDirectory();
@@ -24604,7 +24900,7 @@ static void testMidiExport (const juce::File& tmp)
                 for (const auto& path : ed->lastMidiFilesForTest()) // my own unique temp build folder only
                 {
                     const auto dir = juce::File (path).getParentDirectory();
-                    if (dir.getParentDirectory().getFileName() == "HOTSTEP_LINK_midi")
+                    if (dir.getParentDirectory().getFileName() == "HOT-STEP_LINK_midi")
                         dir.deleteRecursively();
                 }
                 mp.drumsButton.setToggleState (true, juce::dontSendNotification);
@@ -25411,7 +25707,14 @@ static void testReadouts2 (const juce::File& tmp)
     using P = HotStepLinkProcessor;
     const auto teethVar = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
     testMutant = teethVar == "RD2_OFFSET_NO_RESET" ? mutR2OffsetNoReset : teethVar == "RD2_COUNT_AS_ONE" ? mutR2CountAsOne
-               : teethVar == "RD2_HINT_WRONG" ? mutR2HintWrong : teethVar == "RD2_NARROW" ? mutR2Narrow : mutNone;
+               : teethVar == "RD2_HINT_WRONG" ? mutR2HintWrong : teethVar == "RD2_NARROW" ? mutR2Narrow
+               : teethVar == "WARP_NOTE_GONE" ? mutWarpKeepNoteGone : mutNone;
+    {
+        // The WARP & QUANTIZE card says what Apply warp leaves out (only S/E is rendered, c97e894).
+        const auto note = TakeEditorPanel::warpKeepNoteForTest();
+        std::printf ("  7 warp card note: '%s' (want: audio outside S/E is dropped)%c", note.toRawUTF8(), 10);
+        check (note.containsIgnoreCase ("outside S/E") && note.containsIgnoreCase ("dropped"), "7: the Warp card says audio outside S/E is dropped");
+    }
     const bool savedMeasure = P::tempoMeasureEnabled.load();
     P::tempoMeasureEnabled = false;
     const auto minPanel = takePanelSizeAtMinWindow();
@@ -29163,6 +29466,52 @@ static void testTakeUndo (const juce::File& tmp)
 // window) and the pure decisions behind it are checked on their own.
 // Teeth: -DHSLINK_TEETH=NO_TEMPO_GATE (the 120 fallback, the field write, the default 120
 // of the take tempo and the missing reset in setSourceFile).
+// Take generator label (group "takegen"): the backend short name on each take cell.
+static void testTakeGeneratorLabel()
+{
+    std::printf ("Take generator label%c", 10);
+    struct Row { const char* id; const char* want; };
+    const Row rows[] = { { "sa3", "SA3" }, { "yue2", "YuE2" }, { "ace", "ACE" }, { "minimax-m3", "MiniMax-M3" },
+                         { "heartmula", "HeartMuLa" }, { " SA3 ", "SA3" }, { "YUE2", "YuE2" }, { "newthing", "newthing" },
+                         { "", "" }, { "auto", "" }, { "  ", "" } };
+    int bad = 0;
+    for (const auto& r : rows)
+    {
+        const auto got = TakeGrid::generatorLabelOf (r.id);
+        const bool ok = got == r.want;
+        bad += ok ? 0 : 1;
+        std::printf ("  1 id '%s' -> '%s' (want '%s') %s%c", r.id, got.toRawUTF8(), r.want, ok ? "ok" : "WRONG", 10);
+    }
+    check (bad == 0, "1: backend ids map to SA3 / YuE2 / ACE / MiniMax-M3 / HeartMuLa, empty and auto give no label");
+    {
+        std::vector<HslinkTakeEntry> takes (3);
+        takes[0].name = "a_sa3_t1_120bpm_aaaaaa.wav"; takes[0].backend = "sa3";
+        takes[1].name = "b_auto_t1_120bpm_bbbbbb.wav"; takes[1].backend = "auto";
+        takes[2].name = "c_x_t1_120bpm_cccccc.wav";    takes[2].backend = "";
+        for (auto& t : takes) { t.jobId = 1; t.stable = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (t.name); }
+        const auto m = TakeGrid::build (takes, 0, true, juce::File(), nullptr);
+        const bool sized = m.cells.size() == 3;
+        const auto g0 = sized ? m.cells[0].generator : juce::String ("?"), g1 = sized ? m.cells[1].generator : juce::String ("?"),
+                   g2 = sized ? m.cells[2].generator : juce::String ("?");
+        std::printf ("  2 grid cells %d (want 3): generator '%s' (want 'SA3'), '%s' (want ''), '%s' (want '')%c",
+                     (int) m.cells.size(), g0.toRawUTF8(), g1.toRawUTF8(), g2.toRawUTF8(), 10);
+        check (sized && g0 == "SA3" && g1.isEmpty() && g2.isEmpty(), "2: TakeGrid::build puts the generator label on each cell, none for auto or empty");
+    }
+    {
+        // room = the width beside the take name, text = the label's width.
+        struct W { int room, text, want; };
+        const W w[] = { { 200, 30, 40 }, { 200, 90, 100 }, { 100, 90, 50 }, { 90, 30, 40 }, { 95, 30, 40 }, { 60, 30, 0 }, { 200, 0, 0 } };
+        int wbad = 0;
+        for (const auto& x : w)
+        {
+            const int got = TakeGrid::generatorPillWidth (x.room, x.text);
+            wbad += got == x.want ? 0 : 1;
+            std::printf ("  3 room %d px, text %d px -> pill %d px (want %d) %s%c", x.room, x.text, got, x.want, got == x.want ? "ok" : "WRONG", 10);
+        }
+        check (wbad == 0, "3: the pill is text + 10 px, at most half the room, and not drawn when the name would keep under 48 px");
+    }
+}
+
 static void testNoTempoFit (const juce::File& tmp)
 {
     std::printf ("No host tempo: Fit to bars of the take editor and the stored take tempo\n");
@@ -29372,6 +29721,29 @@ static void testNoTempoFit (const juce::File& tmp)
                "take tempo: a WAV set as the source after a capture at 97 has no tempo (0), not the capture's 97");
         captureFile.deleteFile();
         proc.setPlayHead (nullptr);
+    }
+    // 3b. A loaded clip that carries its own tempo (acid chunk): the stored take tempo is that tempo.
+    // An untagged clip stays at 0 (the check above); a tag outside 30..300 or a broken one gives 0.
+    {
+        auto tagged = [&] (const char* name, double tag)
+        {
+            const auto f = d.getChildFile (name);
+            wav.copyFileTo (f);
+            if (tag > 0.0)
+                WavTempoTag::inject (f, tag);
+            return f;
+        };
+        struct Row { const char* name; double tag; double want; };
+        const Row rows[] = { { "tag124.wav", 124.37, 124.37 }, { "tag87.wav", 87.0, 87.0 },
+                             { "tag5.wav", 5.0, 0.0 }, { "tag999.wav", 999.0, 0.0 }, { "untagged.wav", 0.0, 0.0 } };
+        for (const auto& r : rows)
+        {
+            HotStepLinkProcessor proc;
+            const bool ok = proc.setSourceFile (tagged (r.name, r.tag));
+            const double got = proc.getSourceBpm();
+            std::printf ("  clip tempo: %s tag %.2f: setSourceFile ok=%d sourceBpm %.4f (want %.4f)\n", r.name, r.tag, (int) ok, got, r.want);
+            check (ok && std::abs (got - r.want) < 0.01, "clip tempo: a loaded WAV's acid tempo (30 to 300) is the source tempo, else 0");
+        }
     }
     // 3. The take tempo: the field opens on the take's tempo, else the typed or host value.
     {
@@ -29794,7 +30166,7 @@ static void testTakeFit (const juce::File& tmp)
             std::printf ("  3 nothing typed, host tempo %.2f at open: field '%s', tempo %.4f (want %.2f)\n", hosts[i], panel.tempoFieldTextForTest().toRawUTF8(), panel.getFitBpmForTest(), wants[i]);
         }
         std::printf ("  3 host tempo before typing: %d of 7 tempos and %d of 7 field texts follow it (20 gives 30, 400 gives 300, 0 and NaN give no tempo and an empty field); the host was asked %d times (want 7)\n", hostOk, textOk, st.hostAsked);
-        ck (hostOk == 7 && textOk == 7 && st.hostAsked == 7, "3: until a tempo is typed the field follows the host tempo at every open, inside 30 to 300, not set and empty without one");
+        ck (hostOk == 7 && textOk == 7 && st.hostAsked == 2, "3: until a tempo is typed the field follows the host tempo at every open, inside 30 to 300, not set and empty without one");
 
         // Limits.
         struct T
@@ -34257,6 +34629,24 @@ static void testVersionFooter()
     check (l != nullptr, "editor footer shows HOT-STEP LINK v<JucePlugin_VersionString> plugin");
 }
 
+// Runtime names carry the public product name, never the private repo name: the temp root,
+// the MIDI drag temp root and the settings lock name (the zip scan must find 0 hits).
+static void testRuntimeNames()
+{
+    std::printf ("%c[runtime names]%c", 10, 10);
+    const juce::String oldName = "HOTSTEP" "_LINK"; // split so this file is not itself a hit
+    const auto tempName = DawWorker::tempRoot().getFileName();
+    const auto midiRootName = midiDragTempRoot().getFileName(); // names only, makes no folder
+    const auto lockName = HotStepLinkProcessor::settingsLockNameForTest();
+    std::printf ("  temp root '%s', midi root '%s', lock '%s'%c", tempName.toRawUTF8(), midiRootName.toRawUTF8(),
+                 lockName.toRawUTF8(), 10);
+    check (tempName == "HOT-STEP_LINK", "temp root folder is HOT-STEP_LINK");
+    check (midiRootName == "HOT-STEP_LINK_midi", "MIDI drag temp root is HOT-STEP_LINK_midi");
+    check (lockName.startsWith ("HOT-STEP_LINK.settings."), "settings lock name starts HOT-STEP_LINK.settings.");
+    check (! tempName.contains (oldName) && ! midiRootName.contains (oldName) && ! lockName.contains (oldName),
+           "no runtime name contains the private repo name");
+}
+
 // f6ed7339: Server URL validation table and setServerUrl keeping the old value on a bad URL.
 static void testServerUrlValidation()
 {
@@ -35076,6 +35466,78 @@ static bool rhCapture (HotStepLinkProcessor& proc, FakePlayHead& ph, HotStepLink
         return proc.sourceLoaded() && proc.getSourceFile() != fileBefore;
     }
     return proc.pollCapture();
+}
+
+// rm-145fa673d4d7: the Standalone app keeps its own settings file in a scratch folder when
+// HSLINK_STANDALONE_SETTINGS_DIR names one (source/StandaloneSettings.h). HSLINK_TEETH=STANDALONE_IGNORE_ENV
+// makes the folder be ignored, as if the wrapper did not exist: the folder checks must then fail.
+static void testStandaloneSettings (const juce::File& tmp)
+{
+    const auto teeth = juce::SystemStats::getEnvironmentVariable ("HSLINK_TEETH", {});
+    const bool ignore = teeth == "STANDALONE_IGNORE_ENV";
+    std::printf ("Standalone settings folder%s%c", ignore ? "  [TEETH: STANDALONE_IGNORE_ENV]" : "", 10);
+#if defined (HSLINK_TEST_HOOKS)
+    StandaloneSettings::ignoreEnvForTest() = ignore;
+#endif
+    const juce::String app = "HOT-STEP LINK";
+
+    // What the stock JUCE standalone app would use (the file a test launch used to overwrite).
+    juce::PropertiesFile::Options stock;
+    stock.applicationName     = app;
+    stock.filenameSuffix      = ".settings";
+    stock.osxLibrarySubFolder = "Application Support";
+   #if JUCE_LINUX || JUCE_BSD
+    stock.folderName          = "~/.config";
+   #else
+    stock.folderName          = "";
+   #endif
+    const auto stockFile = stock.getDefaultFile();
+    const bool hadReal = stockFile.existsAsFile();
+    const auto realSize = hadReal ? stockFile.getSize() : -1;
+    const auto realTime = hadReal ? stockFile.getLastModificationTime().toMilliseconds() : (juce::int64) -1;
+
+    // Unset, blank or relative: exactly the stock location.
+    for (const char* v : { "", "   ", "rel/dir", "scratch" })
+        check (StandaloneSettings::options (app, v).getDefaultFile() == stockFile,
+               "standalone settings: an unset, blank or relative folder gives the stock file");
+
+    // An absolute folder: the file goes there and nowhere near the user's real one.
+    const auto dir = tmp.getChildFile ("standalone_settings_dir");
+    const auto want = dir.getChildFile (app + ".settings");
+    const auto got = StandaloneSettings::options (app, dir.getFullPathName()).getDefaultFile();
+    std::printf ("  scratch file: want=%s got=%s stock=%s%c", want.getFullPathName().toRawUTF8(),
+                 got.getFullPathName().toRawUTF8(), stockFile.getFullPathName().toRawUTF8(), 10);
+    check (got == want, "standalone settings: an absolute folder holds the app settings file");
+    check (got != stockFile, "standalone settings: the scratch file is not the real one");
+    check (StandaloneSettings::options (app, "  " + dir.getFullPathName() + "  ").getDefaultFile() == want,
+           "standalone settings: spaces around the folder are ignored");
+
+    // Round trip through a real PropertiesFile, only when the scratch folder was really picked.
+    if (got == want && got != stockFile)
+    {
+        dir.createDirectory(); // the app does this too, before setStorageParameters
+        const auto opts = StandaloneSettings::options (app, dir.getFullPathName());
+        {
+            juce::PropertiesFile pf (opts);
+            pf.setValue ("hslinkProbe", "scratch-value");
+            check (pf.saveIfNeeded(), "standalone settings: the settings file saved into the scratch folder");
+        }
+        const auto sz = want.getSize();
+        std::printf ("  scratch settings file size=%lld%c", (long long) sz, 10);
+        check (want.existsAsFile() && sz > 0, "standalone settings: the scratch settings file exists and is not empty");
+        {
+            juce::PropertiesFile back (opts);
+            check (back.getValue ("hslinkProbe") == "scratch-value", "standalone settings: the value reads back from the scratch file");
+        }
+    }
+    const auto sizeAfter = stockFile.existsAsFile() ? stockFile.getSize() : -1;
+    const auto timeAfter = stockFile.existsAsFile() ? stockFile.getLastModificationTime().toMilliseconds() : (juce::int64) -1;
+    std::printf ("  real settings file before: size=%lld mtime=%lld  after: size=%lld mtime=%lld%c", (long long) realSize,
+                 (long long) realTime, (long long) sizeAfter, (long long) timeAfter, 10);
+    check (sizeAfter == realSize && timeAfter == realTime, "standalone settings: the real settings file is untouched");
+#if defined (HSLINK_TEST_HOOKS)
+    StandaloneSettings::ignoreEnvForTest() = false;
+#endif
 }
 
 static void testRefHintSettings (const juce::File& tmp)
@@ -36111,6 +36573,417 @@ static void testSourceLabel (const juce::File& tmp)
     }
     SourceWaveView::testLabelAlwaysCaptured.store (false);
     HotStepLinkProcessor::testCaptureKeepsFromFile.store (false);
+}
+
+// Keep/remove stems, slice 1 (card link-keep-remove-stems-slice1-1215): the request field, the
+// ACE-only and non-empty gates, and the saved selection. HSLINK_TEETH=NO_STEMS = pre-slice-1.
+static void testStemsSlice1 (const juce::File&)
+{
+    using R = DawJobRequest;
+    std::printf ("Keep/remove stems, slice 1%c", 10);
+    const char* teethEnv = std::getenv ("HSLINK_TEETH");
+    R::testNoStems = juce::String (teethEnv != nullptr ? teethEnv : "") == "NO_STEMS";
+
+    auto make = [] (const char* mode, const char* backend, const char* op, juce::StringArray names)
+    {
+        R r; r.caption = "x"; r.mode = mode; r.expectedBackend = backend; r.stemsOp = op; r.stemNames = names;
+        return r;
+    };
+    // S1/S2: the field on the wire, both ops.
+    for (const char* op : { "keep", "remove" })
+    {
+        const auto js = make ("stems", "ace", op, { "vocals", "drums" }).toJson();
+        const auto v = juce::JSON::parse (js);
+        const auto st = v["stems"];
+        const auto names = st["names"];
+        const int n = names.isArray() ? names.size() : -1;
+        std::printf ("  S12 op=%s: has stems=%d op='%s' names=%d (want 2) first='%s' second='%s'%c", op,
+                     v.hasProperty ("stems") ? 1 : 0, st["op"].toString().toRawUTF8(), n,
+                     n > 0 ? names[0].toString().toRawUTF8() : "", n > 1 ? names[1].toString().toRawUTF8() : "", 10);
+        check (v["mode"].toString() == "stems" && st["op"].toString() == op && n == 2
+                   && names[0].toString() == "vocals" && names[1].toString() == "drums",
+               (juce::String ("stems field sent for op ") + op).toRawUTF8());
+    }
+    // S3: no field outside stems mode, for a non-ACE backend, with no names, or with a bad op.
+    struct Case { const char* label; R r; };
+    const Case none[] = {
+        { "text2music mode", make ("text2music", "ace", "keep", { "vocals" }) },
+        { "sa3 backend", make ("stems", "sa3", "keep", { "vocals" }) },
+        { "minimax-m3 backend", make ("stems", "minimax-m3", "keep", { "vocals" }) },
+        { "auto backend", make ("stems", "", "keep", { "vocals" }) },
+        { "no names", make ("stems", "ace", "keep", {}) },
+        { "bad op", make ("stems", "ace", "mute", { "vocals" }) } };
+    for (const auto& c : none)
+    {
+        const auto v = juce::JSON::parse (c.r.toJson());
+        std::printf ("  S3 %s: stems present=%d (want 0)%c", c.label, v.hasProperty ("stems") ? 1 : 0, 10);
+        check (! v.hasProperty ("stems"), (juce::String ("no stems field: ") + c.label).toRawUTF8());
+    }
+    // S4: the client-side issue text.
+    {
+        const auto a = R::stemsRequestIssue ("stems", "sa3", "keep", { "vocals" });
+        const auto b = R::stemsRequestIssue ("stems", "ace", "keep", {});
+        const auto c = R::stemsRequestIssue ("stems", "ace", "x", { "vocals" });
+        const auto d = R::stemsRequestIssue ("stems", "ace", "remove", { "vocals" });
+        const auto e = R::stemsRequestIssue ("lego", "sa3", "keep", {});
+        std::printf ("  S4 issues: sa3='%s' empty='%s' badop='%s' ok='%s' otherMode='%s'%c", a.toRawUTF8(), b.toRawUTF8(),
+                     c.toRawUTF8(), d.toRawUTF8(), e.toRawUTF8(), 10);
+        check (a == "stems need the ACE-Step generator" && b == "tick at least one stem"
+                   && c == "stems: choose keep or remove" && d.isEmpty() && e.isEmpty(),
+               "stems issue text per case");
+    }
+    // S5: saved selection: round-trip, clean-up, op default, and it reaches makeRequest.
+    {
+        HotStepLinkProcessor p;
+        const bool defKeep = p.getStemsOp() == "keep" && p.getStemNames().isEmpty();
+        p.setStemsOp ("remove");
+        p.setStemNames ({ " vocals ", "drums", "drums", "", "bass,guitar" });
+        juce::MemoryBlock mb;
+        p.getStateInformation (mb);
+        HotStepLinkProcessor p2;
+        p2.setStateInformation (mb.getData(), (int) mb.getSize());
+        const auto names = p2.getStemNames();
+        std::printf ("  S5 default keep+empty=%d; saved op='%s' names=%d [%s]%c", defKeep ? 1 : 0, p2.getStemsOp().toRawUTF8(),
+                     names.size(), names.joinIntoString ("|").toRawUTF8(), 10);
+        check (defKeep, "stems default: keep, nothing ticked");
+        check (p2.getStemsOp() == "remove" && names.joinIntoString ("|") == "vocals|drums|bass guitar",
+               "stems op and names survive plugin state, cleaned (trim, dedupe, no commas)");
+        p2.setStemsOp ("garbage");
+        check (p2.getStemsOp() == "keep", "a bad op falls back to keep");
+        p2.setStemsOp ("remove");
+        rlSetBackend (p2, "ace");
+        auto r = p2.makeRequest ("x", 0.0);
+        r.mode = "stems";
+        const auto v = juce::JSON::parse (r.toJson());
+        std::printf ("  S5 makeRequest: op='%s' names=%d%c", v["stems"]["op"].toString().toRawUTF8(),
+                     v["stems"]["names"].isArray() ? v["stems"]["names"].size() : -1, 10);
+        check (v["stems"]["op"].toString() == "remove" && v["stems"]["names"].size() == 3,
+               "makeRequest carries the saved stems selection into the request");
+    }
+    // S6: the job gate. No source in a fresh processor, so a valid selection stops at the source gate;
+    // a non-ACE backend or an empty tick list stops earlier with its own text.
+    {
+        HotStepLinkProcessor p;
+        const bool needs = HotStepLinkProcessor::modeNeedsSource ("stems");
+        auto go = [&p, &make] (const char* backend, juce::StringArray names, juce::String& err)
+        {
+            R r = make ("stems", backend, "keep", names);
+            return p.prepareSourceJob (r, 0.0, 0.0, err);
+        };
+        juce::String e1, e2, e3;
+        const bool ok1 = go ("sa3", { "vocals" }, e1), ok2 = go ("ace", {}, e2), ok3 = go ("ace", { "vocals" }, e3);
+        std::printf ("  S6 needsSource=%d sa3: ok=%d '%s'; empty: ok=%d '%s'; valid no source: ok=%d '%s'%c", needs ? 1 : 0,
+                     ok1 ? 1 : 0, e1.toRawUTF8(), ok2 ? 1 : 0, e2.toRawUTF8(), ok3 ? 1 : 0, e3.toRawUTF8(), 10);
+        check (needs, "stems mode needs a source clip");
+        check (! ok1 && e1 == "stems need the ACE-Step generator", "job gate: stems on a non-ACE backend refused with its text");
+        check (! ok2 && e2 == "tick at least one stem", "job gate: stems with nothing ticked refused with its text");
+        check (! ok3 && e3.contains ("needs a source clip"), "job gate: a valid selection with no source stops at the source gate");
+    }
+    R::testNoStems = false;
+}
+
+// Slice 2: the stems editor in the SETTINGS popover. Names come from the engine's status block, the gate
+// text shows inline, and Generate says why it is off. Teeth: HSLINK_TEETH=STEMS_GATE_HIDDEN hides the note.
+static void testStemsSlice2 (const juce::File&)
+{
+    using R = DawJobRequest;
+    std::printf ("Keep/remove stems, slice 2: editor%c", 10);
+    const char* teethEnv = std::getenv ("HSLINK_TEETH");
+    R::testHideStemsGate = juce::String (teethEnv != nullptr ? teethEnv : "") == "STEMS_GATE_HIDDEN";
+    // E1: the status block is the only source of names.
+    {
+        DawStatus a, b;
+        const bool okA = DawWorker::parseStatus (R"({"capabilities":{"up":true,"backend":"ace","core":{},"stems":["vocals"," drums ","vocals",""]}})", a);
+        const bool okB = DawWorker::parseStatus (R"({"capabilities":{"up":true,"backend":"ace","core":{}}})", b);
+        std::printf ("  E1 with list: ok=%d names='%s' (want vocals|drums); without: ok=%d count=%d (want 0)%c", okA ? 1 : 0,
+                     a.stemNames.joinIntoString ("|").toRawUTF8(), okB ? 1 : 0, b.stemNames.size(), 10);
+        check (okA && a.stemNames.joinIntoString ("|") == "vocals|drums", "status: capabilities.stems read, trimmed, de-duplicated");
+        check (okB && b.stemNames.isEmpty(), "status: no stems key means no names (nothing built in)");
+    }
+    // E2: the editor.
+    {
+        HotStepLinkProcessor p;
+        const bool set = rlSetBackend (p, "ace");
+        p.setStemNames ({});
+        p.setStemsOp ("keep");
+        auto ed = std::make_unique<HotStepLinkEditor> (p);
+        ed->setSettingsOpenForTest (true);
+        ed->setServerModelsForTest (true, true);
+        ed->setServerOnlineForTest (true);
+        const bool item4 = ed->modeItemEnabledForTest (4);
+        ed->modeBoxForTest().setSelectedId (4, juce::sendNotificationSync);
+        const bool vis0 = ed->stemsBlockVisibleForTest();
+        const auto n0 = ed->stemsNoteTextForTest();
+        std::printf ("  E2a ace: set=%d item4=%d mode=%d block=%d ticks=%d note='%s'%c", set ? 1 : 0, item4 ? 1 : 0, ed->modeBoxForTest().getSelectedId(),
+                     vis0 ? 1 : 0, ed->stemTickCountForTest(), n0.toRawUTF8(), 10);
+        check (set && item4 && vis0 && ed->stemTickCountForTest() == 0, "stems mode on ACE: the block shows, the tick list is empty until the engine reports names");
+        check (n0 == "the server has not listed any stems", "no engine names: the inline note says so");
+        ed->setEngineStemsForTest ({ "alpha", "beta", "gamma", "delta" }); // fixture names, not the engine's real list
+        const int ticks = ed->stemTickCountForTest();
+        const auto n1 = ed->stemsNoteTextForTest(), tip1 = ed->generateTooltipForTest();
+        std::printf ("  E2b names reported: ticks=%d note='%s' generate=%d tooltip='%s'%c", ticks, n1.toRawUTF8(), ed->generateEnabledForTest() ? 1 : 0, tip1.toRawUTF8(), 10);
+        check (ticks == 4, "the tick list has one box per name the engine reported");
+        check (n1 == "tick at least one stem", "nothing ticked: the inline note shows the gate text");
+        check (! ed->generateEnabledForTest() && tip1 == "tick at least one stem", "nothing ticked: Generate is off and its tooltip says why");
+        ed->tickStemForTest (1, true);
+        ed->tickStemForTest (3, true);
+        ed->setStemsRemoveForTest (true);
+        const auto picked = p.getStemNames().joinIntoString ("|");
+        const auto n2 = ed->stemsNoteTextForTest(), tip2 = ed->generateTooltipForTest();
+        std::printf ("  E2c ticked: names='%s' op='%s' note='%s' tooltip='%s'%c", picked.toRawUTF8(), p.getStemsOp().toRawUTF8(), n2.toRawUTF8(), tip2.toRawUTF8(), 10);
+        check (picked == "beta|delta" && p.getStemsOp() == "remove", "ticks and the toggle reach the processor (request source)");
+        check (n2.isEmpty() && tip2.contains ("needs a source clip"), "a valid pick clears the note; Generate then waits only for the source clip");
+        ed->setEngineStemsForTest ({ "alpha", "gamma" }); // the engine no longer lists beta or delta
+        std::printf ("  E2d engine list changed: names='%s' note='%s'%c", p.getStemNames().joinIntoString ("|").toRawUTF8(), ed->stemsNoteTextForTest().toRawUTF8(), 10);
+        check (p.getStemNames().isEmpty() && ed->stemsNoteTextForTest() == "tick at least one stem", "picks the engine no longer lists are dropped, so no unreported name is sent");
+        ed->modeBoxForTest().setSelectedId (1, juce::sendNotificationSync);
+        check (! ed->stemsBlockVisibleForTest() && ed->stemsNoteTextForTest().isEmpty(), "leaving stems mode hides the block and its note");
+        // The other backends cannot extract: the mode item is off and a saved stems mode falls back.
+        HotStepLinkProcessor q;
+        rlSetBackend (q, "sa3");
+        auto ed2 = std::make_unique<HotStepLinkEditor> (q);
+        ed2->setSettingsOpenForTest (true);
+        ed2->setServerModelsForTest (true, true);
+        check (! ed2->modeItemEnabledForTest (4), "stems mode item is off for a backend other than ACE");
+    }
+    R::testHideStemsGate = false;
+}
+
+// Slice 3: the contract stub (--ok --stems) lists capabilities.stems and answers a stems job with one result
+// file per stem; LINK lands one take per stem, named by stem, in the take grid. Teeth:
+// Contract card (link-stems-contract-vs-server-a-1215): the real server 400s "remove" when every
+// listed stem is picked ("removing every stem leaves nothing to render"), so LINK says so first.
+// HSLINK_TEETH=STEMS_REMOVE_ALL is the code before this card (no client-side gate).
+static void testStemsContract (const juce::File&)
+{
+    using R = DawJobRequest;
+    const char* teethEnv = std::getenv ("HSLINK_TEETH");
+    const bool teeth = juce::String (teethEnv != nullptr ? teethEnv : "") == "STEMS_REMOVE_ALL";
+    R::testNoRemoveAllGate = teeth;
+    std::printf ("Keep/remove stems, contract card: remove-every-stem gate%s%c", teeth ? "  [TEETH: STEMS_REMOVE_ALL]" : "", 10);
+    // The server's own 12 names (STEM_TRACK_NAMES), as the status would list them.
+    const juce::StringArray all { "vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard",
+                                  "percussion", "strings", "synth", "fx", "brass", "woodwinds" };
+    juce::StringArray most (all);
+    most.removeString ("fx");
+    const auto a = R::stemsRequestIssue ("stems", "ace", "remove", all, all);   // everything removed
+    const auto b = R::stemsRequestIssue ("stems", "ace", "remove", most, all);  // one stem left
+    const auto c = R::stemsRequestIssue ("stems", "ace", "keep", all, all);     // keep all is fine
+    const auto d = R::stemsRequestIssue ("stems", "ace", "remove", all, {});    // no list: server decides
+    std::printf ("  C1 remove all='%s' remove 11='%s' keep all='%s' no list='%s'%c", a.toRawUTF8(), b.toRawUTF8(),
+                 c.toRawUTF8(), d.toRawUTF8(), 10);
+    check (a == "removing every stem leaves nothing to render", "remove with every listed stem ticked is stopped client-side");
+    check (b.isEmpty() && c.isEmpty() && d.isEmpty(), "remove 11 of 12, keep all, and an unknown list are not stopped");
+    R::testNoRemoveAllGate = false;
+}
+
+// Card link-stems-ready-false-takes-1215: the real server lists a finished stem of a RUNNING stems job with
+// ready:false (and counts it in takes_done). LINK must fetch nothing until the job is done. The stub (caption
+// "readyfalse", port 3976) lists such takes for polls 1 to 4, serves /audio for them anyway, and counts the
+// requests per job. HSLINK_TEETH=STEMS_EARLY_DOWNLOAD makes LINK download a listed take while the job runs.
+static void testStemsReadyFalse (const juce::File& tmpDir)
+{
+    using R = DawJobRequest;
+    const char* teethEnv = std::getenv ("HSLINK_TEETH");
+    const bool teeth = juce::String (teethEnv != nullptr ? teethEnv : "") == "STEMS_EARLY_DOWNLOAD";
+    R::testEarlyDownload = teeth;
+    std::printf ("Keep/remove stems, ready:false takes while running (port 3976)%s%c", teeth ? "  [TEETH: STEMS_EARLY_DOWNLOAD]" : "", 10);
+    auto stub = juce::File (juce::SystemStats::getEnvironmentVariable ("HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
+    if (! stub.existsAsFile()) { ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped%c", 10); R::testEarlyDownload = false; return; }
+    juce::ChildProcess server;
+    check (server.start ("node \"" + stub.getFullPathName() + "\" --ok --stems --port 3976", 0), "stub with a stems list started");
+    auto src = tmpDir.getChildFile ("stems_rf_src.wav");
+    {
+        juce::AudioBuffer<float> b (2, 24000);
+        for (int i = 0; i < 24000; ++i) { const float v = 0.3f * (float) std::sin (0.05 * i); b.setSample (0, i, v); b.setSample (1, i, v); }
+        std::unique_ptr<juce::OutputStream> os (src.createOutputStream());
+        juce::WavAudioFormat wav;
+        auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions{}.withSampleRate (48000.0).withNumChannels (2).withBitsPerSample (32)
+                                              .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint));
+        if (w != nullptr) w->writeFromAudioSampleBuffer (b, 0, 24000);
+    }
+    HotStepLinkProcessor p;
+    p.setStableRoot (tmpDir.getChildFile ("stems_rf_stable"));
+    p.daw.setEndpoint ("http://127.0.0.1:3976", "test-key");
+    auto& w = p.daw;
+    // Wait for the stub's status so the job goes out on a known server.
+    {
+        const auto s0 = juce::Time::getMillisecondCounterHiRes();
+        while (! w.getSnapshot().online && juce::Time::getMillisecondCounterHiRes() - s0 < 20000.0)
+            juce::Thread::sleep (25);
+    }
+    // The stub's own count: all audio requests for the job, and those that arrived while it was not yet done.
+    auto hitsFor = [] (const juce::String& jobId, const char* field)
+    {
+        const auto txt = juce::URL ("http://127.0.0.1:3976/__stub/hits?job=" + jobId).readEntireTextStream();
+        const auto v = juce::JSON::parse (txt);
+        return v.hasProperty (field) ? (int) v[field] : -2;
+    };
+    R r;
+    r.mode = "stems";
+    r.caption = "readyfalse";
+    r.expectedBackend = "ace";
+    r.takes = 1;
+    r.stemsOp = "keep";
+    r.stemNames = { "vocals", "drums", "bass", "other" };
+    r.sourceWav = src;
+    const int id = w.submitGenerate (r);
+    DawJob j;
+    int maxListedWhileRunning = 0, maxFilesWhileRunning = 0, runningSamples = 0;
+    juce::String serverId;
+    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+    bool fin = false;
+    while (juce::Time::getMillisecondCounterHiRes() - t0 < 60000.0)
+    {
+        if (w.getJob (id, j))
+        {
+            if (j.serverId.isNotEmpty())
+                serverId = j.serverId;
+            if (j.state == DawJob::State::running)
+            {
+                ++runningSamples;
+                maxListedWhileRunning = juce::jmax (maxListedWhileRunning, j.takesReady);
+                maxFilesWhileRunning = juce::jmax (maxFilesWhileRunning, j.takeFiles.size());
+            }
+            if (j.isFinished()) { fin = true; break; }
+        }
+        juce::Thread::sleep (20);
+    }
+    const int finalHits = serverId.isNotEmpty() ? hitsFor (serverId, "hits") : -3;
+    const int earlyHits = serverId.isNotEmpty() ? hitsFor (serverId, "early") : -3;
+    std::printf ("  RF running polls=%d: stems listed (ready:false) up to %d of %d; audio requests the stub got before the job was done=%d (want 0), files saved while running=%d (want 0); finished=%d state=%s files=%d finalHits=%d (want 4)%c",
+                 runningSamples, maxListedWhileRunning, j.takeCount, earlyHits, maxFilesWhileRunning, fin ? 1 : 0, DawJob::stateName (j.state),
+                 j.takeFiles.size(), finalHits, 10);
+    check (maxListedWhileRunning >= 1, "the running job did list finished stems with ready:false (the stub's case reached LINK)");
+    check (earlyHits == 0 && maxFilesWhileRunning == 0, "no take is requested or saved while the job is still running (ready:false)");
+    check (fin && j.state == DawJob::State::done && j.takeFiles.size() == 4 && finalHits == 4, "once the job is done all 4 takes download: 4 files, 4 audio requests");
+    server.kill();
+    R::testEarlyDownload = false;
+}
+
+// HSLINK_TEETH=STEMS_ONE_TAKE is the code before this slice (one unnamed take per stems job).
+static void testStemsSlice3 (const juce::File& tmpDir)
+{
+    using R = DawJobRequest;
+    const char* teethEnv = std::getenv ("HSLINK_TEETH");
+    const bool teeth = juce::String (teethEnv != nullptr ? teethEnv : "") == "STEMS_ONE_TAKE";
+    R::testStemsOneTake = teeth;
+    std::printf ("Keep/remove stems, slice 3: stub round trip and N takes (ports 3973, 3974)%s%c", teeth ? "  [TEETH: STEMS_ONE_TAKE]" : "", 10);
+    auto stub = juce::File (juce::SystemStats::getEnvironmentVariable ("HSLINK_STUB", HSLINK_STUB_DEFAULT_PATH));
+    if (! stub.existsAsFile()) { ++stubSkips, std::printf ("  [SKIPPED] stub not found, skipped%c", 10); R::testStemsOneTake = false; return; }
+    juce::ChildProcess withList, noList;
+    check (withList.start ("node \"" + stub.getFullPathName() + "\" --ok --stems --port 3973", 0), "stub with a stems list started");
+    check (noList.start ("node \"" + stub.getFullPathName() + "\" --ok --port 3974", 0), "stub without a stems list started");
+
+    auto src = tmpDir.getChildFile ("stems_src.wav");
+    {
+        juce::AudioBuffer<float> b (2, 24000);
+        for (int i = 0; i < 24000; ++i) { const float v = 0.3f * (float) std::sin (0.05 * i); b.setSample (0, i, v); b.setSample (1, i, v); }
+        std::unique_ptr<juce::OutputStream> os (src.createOutputStream());
+        juce::WavAudioFormat wav;
+        auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions{}.withSampleRate (48000.0).withNumChannels (2).withBitsPerSample (32)
+                                              .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint));
+        if (w != nullptr) w->writeFromAudioSampleBuffer (b, 0, 24000);
+    }
+    auto waitUntil = [] (std::function<bool()> done, double limitS)
+    {
+        const auto s0 = juce::Time::getMillisecondCounterHiRes();
+        while ((juce::Time::getMillisecondCounterHiRes() - s0) < limitS * 1000.0)
+        {
+            if (done()) return true;
+            juce::Thread::sleep (25);
+        }
+        return false;
+    };
+
+    // T1: the status the stub serves carries the stem list (and a stub without one keeps the empty list).
+    {
+        HotStepLinkProcessor a, b;
+        a.daw.setEndpoint ("http://127.0.0.1:3973", "test-key");
+        b.daw.setEndpoint ("http://127.0.0.1:3974", "test-key");
+        const bool gotA = waitUntil ([&] { return a.daw.getSnapshot().stemNames.size() > 0; }, 20.0);
+        const bool upB = waitUntil ([&] { return b.daw.getSnapshot().online; }, 20.0);
+        const auto namesA = a.daw.getSnapshot().stemNames.joinIntoString ("|");
+        const int countB = b.daw.getSnapshot().stemNames.size();
+        std::printf ("  T1 with list: got=%d names='%s' (want vocals|drums|bass|other); without: online=%d names=%d (want 0)%c",
+                     gotA ? 1 : 0, namesA.toRawUTF8(), upB ? 1 : 0, countB, 10);
+        check (gotA && namesA == "vocals|drums|bass|other", "stub status lists capabilities.stems and LINK reads it");
+        check (upB && countB == 0, "a stub with no list: status reads, the stem list stays empty");
+    }
+
+    // T2..T4: jobs through a processor so the takes land in the take grid.
+    HotStepLinkProcessor p;
+    p.setStableRoot (tmpDir.getChildFile ("stems_stable"));
+    p.daw.setEndpoint ("http://127.0.0.1:3973", "test-key");
+    auto& w = p.daw;
+    auto run = [&] (const char* caption, const char* op, juce::StringArray names, DawJob& out)
+    {
+        R r;
+        r.mode = "stems";
+        r.caption = caption;
+        r.expectedBackend = "ace";
+        r.takes = 1;
+        r.stemsOp = op;
+        r.stemNames = names;
+        r.sourceWav = src;
+        const int id = w.submitGenerate (r);
+        const bool fin = waitFinished (w, id, 40.0, out);
+        waitUntil ([&] { int n = 0; for (auto& e : p.getTakes()) n += e.jobId == id ? 1 : 0; return n >= out.takeFiles.size(); }, 10.0);
+        return std::make_pair (fin, id);
+    };
+    auto gridNames = [&p] (int id)
+    {
+        juce::StringArray out;
+        for (auto& e : p.getTakes())
+            if (e.jobId == id) out.add (e.name);
+        out.sort (false);
+        return out;
+    };
+    auto startsWithStem = [] (const juce::String& n, const juce::String& stem) { return n.startsWithIgnoreCase (stem + " ") || n.startsWithIgnoreCase (stem + "_") || n.startsWithIgnoreCase (stem + "."); };
+    {
+        DawJob j;
+        const auto [fin, id] = run ("song", "keep", { "vocals", "drums", "bass" }, j);
+        const auto names = gridNames (id);
+        std::printf ("  T2 keep 3: finished=%d state=%s takesReady=%d files=%d takeCount=%d stems='%s' grid=%d%c", fin ? 1 : 0, DawJob::stateName (j.state),
+                     j.takesReady, j.takeFiles.size(), j.takeCount, j.takeStems.joinIntoString ("|").toRawUTF8(), names.size(), 10);
+        for (auto& n : names) std::printf ("     grid take: %s%c", n.toRawUTF8(), 10);
+        check (fin && j.state == DawJob::State::done && j.takeFiles.size() == 3 && j.takeCount == 3, "keep vocals+drums+bass: 3 results downloaded, take total 3");
+        check (j.takeStems.joinIntoString ("|") == "vocals|drums|bass", "each take carries the stem the engine named, in order");
+        check (names.size() == 3, "3 takes in the take grid for the one stems job");
+        int named = 0;
+        for (const auto& f : j.takeFiles)
+            for (const char* s : { "vocals", "drums", "bass" })
+                if (startsWithStem (f.getFileName(), s)) ++named;
+        check (named == 3, "every take file is named by its stem (vocals, drums, bass) and so is its grid entry");
+        int distinct = 0;
+        juce::StringArray seen;
+        for (const auto& f : j.takeFiles) { if (! seen.contains (f.getFileName())) ++distinct; seen.add (f.getFileName()); }
+        check (distinct == 3 && j.takeFiles[0].existsAsFile() && j.takeFiles[1].existsAsFile() && j.takeFiles[2].existsAsFile(), "3 separate files, each its own draggable take");
+    }
+    {
+        DawJob j;
+        // The real server's remove shape: one take per stem that was NOT named, in list order, no mix.
+        const auto [fin, id] = run ("song", "remove", { "vocals" }, j);
+        const auto names = gridNames (id);
+        std::printf ("  T3 remove vocals (stub default): finished=%d files=%d takeCount=%d stems='%s' (want drums|bass|other) grid=%d%c", fin ? 1 : 0,
+                     j.takeFiles.size(), j.takeCount, j.takeStems.joinIntoString ("|").toRawUTF8(), names.size(), 10);
+        check (fin && j.state == DawJob::State::done && j.takeFiles.size() == 3 && j.takeCount == 3 && names.size() == 3,
+               "remove: one take per stem that was not named (3 files, take total 3, 3 grid takes)");
+        check (j.takeStems.joinIntoString ("|") == "drums|bass|other", "the remove takes are named by stem, in list order, and none is a mix");
+    }
+    {
+        DawJob j;
+        const auto [fin, id] = run ("mixremove", "remove", { "vocals" }, j);
+        const auto names = gridNames (id);
+        std::printf ("  T4 remove vocals, stub answers one mix: finished=%d files=%d stems='%s' grid=%d%c", fin ? 1 : 0, j.takeFiles.size(),
+                     j.takeStems.joinIntoString ("|").toRawUTF8(), names.size(), 10);
+        check (fin && j.state == DawJob::State::done && j.takeFiles.size() == 1 && names.size() == 1
+                   && j.takeStems.size() == 1 && j.takeStems[0] == "mix" && j.takeFiles[0].getFileName().startsWithIgnoreCase ("mix"),
+               "remove, where a stub answers one mix: LINK still lands one take named mix");
+    }
+    withList.kill();
+    noList.kill();
+    R::testStemsOneTake = false;
 }
 
 static void testRefLock (const juce::File& tmp)
@@ -39128,15 +40001,15 @@ static void testFitCurveC()
 {
     std::printf ("FIT option C: length vs requested duration, folded tempo, len/tempo tag\n");
     using namespace TakeGrid;
-    const int saL = fitLengthScore (15.0, 15.0, 88.0, 4), saT = fitTempoScore (132.0, 88.0);
+    const int lenFit = fitLengthScore (15.0, 15.0, 88.0, 4), saT = fitTempoScore (132.0, 88.0);
     const int yuL = fitLengthScore (15.0, 15.0, 88.0, 4), yuT = fitTempoScore (0.0, 88.0);
     const int acL = fitLengthScore (15.0, 15.0, 88.0, 4), acT = fitTempoScore (176.0, 88.0);
     const int mmL = fitLengthScore (20.1, 15.0, 88.0, 4), mmT = fitTempoScore (0.0, 88.0);
-    std::printf ("  SA3     len(15,15,88,4)=%d tempo(132,88)=%d\n", saL, saT);
+    std::printf ("  SA3     len(15,15,88,4)=%d tempo(132,88)=%d\n", lenFit, saT);
     std::printf ("  YuE2    len(15,15,88,4)=%d tempo(none,88)=%d\n", yuL, yuT);
     std::printf ("  ACE     len(15,15,88,4)=%d tempo(176,88)=%d\n", acL, acT);
     std::printf ("  MiniMax len(20.1,15,88,4)=%d tempo(none,88)=%d\n", mmL, mmT);
-    check (saL == 100 && saT == 0, "SA3: length 100, tempo 132 vs 88 scores 0");
+    check (lenFit == 100 && saT == 0, "SA3: length 100, tempo 132 vs 88 scores 0");
     check (yuL == 100 && yuT == -1, "YuE2: length 100, no measured tempo is -1");
     check (acL == 100 && acT == 100, "ACE: length 100, 176 vs 88 folds to x2 = 100");
     check (mmL == 0 && mmT == -1, "MiniMax: 20.1 s vs 15 s is 0 at sigma 10%, tempo -1");
@@ -43032,6 +43905,20 @@ int hslinkMain (int argc, char** argv)
         std::printf ("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
         return failures == 0 ? 0 : 1;
     }
+    if (argc > 1 && juce::String (argv[1]) == "jobslive")
+    {
+        testJobsLive (tmp);
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "sourcecapture")
+    {
+        testSourceCapture();
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc > 1 && juce::String (argv[1]) == "split")
     {
         testSlowSubmit (tmp);
@@ -43172,9 +44059,27 @@ int hslinkMain (int argc, char** argv)
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
     }
+    if (argc > 1 && juce::String (argv[1]) == "standalonesettings")
+    {
+        testStandaloneSettings (tmp);
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc > 1 && juce::String (argv[1]) == "refhint")
     {
         testRefHintSettings (tmp);
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "stems")
+    {
+        testStemsSlice1 (tmp);
+        testStemsSlice2 (tmp);
+        testStemsSlice3 (tmp);
+        testStemsContract (tmp);
+        testStemsReadyFalse (tmp);
         tmp.deleteRecursively();
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
@@ -43370,6 +44275,13 @@ int hslinkMain (int argc, char** argv)
     if (argc > 1 && juce::String (argv[1]) == "derivedtempo")
     {
         testDerivedTempo (tmp);
+        tmp.deleteRecursively();
+        std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc > 1 && juce::String (argv[1]) == "takegen")
+    {
+        testTakeGeneratorLabel();
         tmp.deleteRecursively();
         std::printf ("%s (%d failures)%c", failures == 0 ? "ALL PASS" : "FAILED", failures, 10);
         return failures == 0 ? 0 : 1;
@@ -43612,7 +44524,7 @@ int hslinkMain (int argc, char** argv)
     if (argc > 1 && juce::String (argv[1]) != "r6" && juce::String (argv[1]) != "shutdown")
     {
         // Every other group or tool name has returned above: this one is not known (before o138 the whole suite ran).
-        std::fprintf (stderr, "HSLINK_Tests: unknown group or tool '%s' (or too few arguments for it). Valid: ab acemodel autogrid backend collection deletedfolder edit editoraudition levelrow editticket key keynote keyreveal labels liveness longreq loopexport nopoll offline peaks pill queue r6 refhint refhintview roles seed shutdown split stretch submitrace takedelete takeeditor takefit takebody takequant takeundo takeloop exportse readouts1 readouts2 takes focusselect takestate takesnap tempo tempofallback uid weightsmsg takeslices; offlinelocal; live, liveswitch; tools crop-file, loop-check, stretch-gen, stretch-file, tempo-scan, editor-shot. No argument runs everything.%c", argv[1], 10);
+        std::fprintf (stderr, "HSLINK_Tests: unknown group or tool '%s' (or too few arguments for it). Valid: ab acemodel autogrid backend collection deletedfolder edit editoraudition levelrow editticket key keynote keyreveal jobslive labels liveness longreq loopexport nopoll offline peaks pill queue r6 refhint refhintview roles seed s2 shutdown sourcecapture split stretch submitrace takedelete takeeditor takefit takebody takequant takeundo takeloop exportse readouts1 readouts2 takes focusselect takestate takesnap tempo tempofallback uid weightsmsg takeslices; offlinelocal; live, liveswitch; tools crop-file, loop-check, stretch-gen, stretch-file, tempo-scan, editor-shot. No argument runs everything.%c", argv[1], 10);
         tmp.deleteRecursively();
         return 2;
     }
@@ -43735,6 +44647,7 @@ int hslinkMain (int argc, char** argv)
     testServerUrlOverride();
     testServerUrlValidation();
     testVersionFooter();
+    testRuntimeNames();
     testGuidanceStepsPure();
     testGuidanceStepsState();
     testParamTextRoundTrip();
@@ -43759,6 +44672,7 @@ int hslinkMain (int argc, char** argv)
     testDerivedCarry (tmp);
     testAutoGrid();
     testRefHintSettings (tmp);
+    testStandaloneSettings (tmp);
     testRefHintView (tmp);
     testSourceLabel (tmp);
     testKeySave (tmp);

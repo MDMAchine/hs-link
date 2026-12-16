@@ -25,6 +25,11 @@
 
 #define HSLINK_VERSION "v" JucePlugin_VersionString  // from CMake project() VERSION, the only version source
 
+// Public product name for runtime names that land on a user's disk or in a named lock: the
+// temp root (<temp>/HOT-STEP_LINK), its MIDI sibling (<temp>/HOT-STEP_LINK_midi), the debug
+// log folder and the settings lock. Never the private repo name; a shipped binary must not carry it.
+inline constexpr const char* kHslTempFolder = "HOT-STEP_LINK";
+
 // Teeth switches that default to the shipped behaviour (shutdownGuard, signalWorkerEarly,
 // captureByForm, cancelBeforePublish, recordBeforeCopy). They exist only in a test build
 // (HSLINK_TEST_HOOKS); in the plugin the switch is not compiled in, this reads true, and
@@ -158,6 +163,9 @@ struct DawStatus
     juce::String capsBackend;   // capabilities.backend, trimmed and lower-cased
     juce::uint32 capsCovered = 0;
     juce::uint32 capsIgnored = 0;
+    // Stem names the engine reports (capabilities.stems, array of strings). Empty = the engine
+    // has not said (older server): the stems tick list stays empty, nothing is hard coded.
+    juce::StringArray stemNames;
 
     // Pure: the status pill text for an online server. etaBackend is eta.backend from
     // the status reply, engineModel is loaded_model (the ACE model name only).
@@ -197,6 +205,28 @@ struct DawJobRequest
     juce::File sourceWav;          // set = multipart with src_audio
     bool hasRegion = false;        // repaint: region { start_s, end_s }
     double regionStartS = 0.0, regionEndS = 0.0;
+    // Keep/remove stems (design note KEEP_REMOVE_STEMS_NOTE_1214, slice 1). Used only when
+    // mode == "stems": request field stems { op: keep|remove, names: [..] }. No editor yet.
+    juce::String stemsOp;          // "keep" or "remove"; anything else = no stems field
+    juce::StringArray stemNames;   // names exactly as the engine reports them (not hard coded here)
+    // Pure: why a stems request cannot go out, empty when it can. Checked client-side so a
+    // non-ACE backend or an empty selection never reaches the server as a doomed request.
+    static juce::String stemsRequestIssue (const juce::String& mode, const juce::String& backend,
+                                           const juce::String& op, const juce::StringArray& names,
+                                           const juce::StringArray& listed = {});
+    #if defined (HSLINK_TEST_HOOKS)
+    static inline bool testNoRemoveAllGate = false;    // teeth: contract card, remove-all not caught client-side
+    static inline bool testNoStems = false;            // teeth: pre-slice-1 (no stems field, no gate)
+    static inline bool testHideStemsGate = false;      // teeth: slice 2 editor shows no inline gate message
+    static inline bool testStemsOneTake = false;       // teeth: slice 3 N-take path off (one unnamed take per stems job)
+    static inline bool testEarlyDownload = false;      // teeth: download a stems take while the job still runs (ready:false)
+    #else
+    static constexpr bool testNoRemoveAllGate = false; // release: the remove-all gate is always on
+    static constexpr bool testNoStems = false; // release: teeth branch folds away
+    static constexpr bool testHideStemsGate = false; // release: the editor's gate note is always shown
+    static constexpr bool testStemsOneTake = false; // release: one take per stem the server returns
+    static constexpr bool testEarlyDownload = false; // release: takes download only once the job is done
+    #endif
 #if defined (HSLINK_TEETH_BAD_FIELD)
     juce::String formField { "req" };     // teeth: wrong multipart field
 #else
@@ -333,6 +363,7 @@ struct DawJob
     juce::String ditModel;         // server dit_model, empty = not reported
     juce::String phase;            // server phase (e.g. loading_model), empty = not reported
     juce::Array<juce::int64> takeSeeds; // takes[n].seed, -1 = not reported
+    juce::StringArray takeStems;    // takes[n].stem (stems jobs: the stem each take holds), "" = not reported
     juce::Array<float> takeGuardDb; // peak guard gain per downloaded take (dB, 0 = none)
     // understand result
     double bpm = 0.0;
@@ -725,10 +756,10 @@ public:
     mutable std::mutex keptLock; // guards keptPart only
     juce::File keptPart;
     juce::File getTakesFolder() const;
-    // Default: <temp>/HOTSTEP_LINK/session_<ms>_<6 hex>/ (a bare worker; the processor
+    // Default: <temp>/HOT-STEP_LINK/session_<ms>_<6 hex>/ (a bare worker; the processor
     // points its worker at its own temp session folder instead)
     static juce::File defaultTakesFolder();
-    // <temp>/HOTSTEP_LINK, or HSLINK_TEMP_ROOT when set (tests).
+    // <temp>/HOT-STEP_LINK, or HSLINK_TEMP_ROOT when set (tests).
     static juce::File tempRoot();
     // Delete session_* folders and capture WAVs under root older than maxAgeMs. Returns count removed.
     // A session folder goes only when all three hold: (1) its owner.lock could be
@@ -1293,6 +1324,7 @@ namespace TakeGrid
         int tempoState = HslinkTakeEntry::tempoNotMeasured; // HslinkTakeEntry::TempoState
         TempoMeasure::Result tempo;                         // meaningful in state measured
         TempoResolve::Resolved resolved;                    // the tempo of the grid and its source (HslinkTakeEntry::resolvedTempo)
+        juce::String generator;                             // generatorLabelOf (HslinkTakeEntry::backend), empty = no label
         double durationS = 0.0;                             // HslinkTakeEntry::durationS, 0 = unknown
         int fitScore = -1;                                  // lower of the present fit parts, -1 = no score (set by the editor)
         int fitLen = -1, fitTempo = -1;                     // fitLengthScore / fitTempoScore, -1 = no part (set by the editor)
@@ -1352,6 +1384,15 @@ namespace TakeGrid
     // The take length painted in a grid cell: under 60 s one decimal ('4.0 s'), else m:ss
     // rounded to the second ('1:15'). {} for an unknown length (0 or less).
     juce::String lengthTextOf (double seconds);
+    // The generator shown on a take cell: the display name of the backend the take was asked of
+    // (DawWorker::backendLabel: SA3, YuE2, ACE, MiniMax-M3, HeartMuLa). {} when the backend id is
+    // empty or "auto" (no backend was named, so none is claimed). Ids are trimmed and lower-cased;
+    // an id this build has no name for is shown as it is.
+    juce::String generatorLabelOf (const juce::String& backendId);
+    // Width of the generator pill in a cell head, px. 0 = not drawn: the name keeps at least
+    // kGeneratorNameMin px, and the pill takes at most half the room beside the name.
+    constexpr int kGeneratorNameMin = 48;
+    int generatorPillWidth (int roomPx, int textPx);
     struct Model
     {
         std::vector<Cell> cells;  // one per take entry, in list order, shown or not
@@ -2148,7 +2189,7 @@ public:
     // tick; a clip deleted since is reported by prepareSourceJob when Generate is clicked.
     bool sourceLoaded() const { return sourceLenS > 0.0 && sourceFile != juce::File(); }
     juce::String getSourceStateText() const;
-    static bool modeNeedsSource (const juce::String& mode) { return mode == "repaint" || mode == "lego"; }
+    static bool modeNeedsSource (const juce::String& mode) { return mode == "repaint" || mode == "lego" || (mode == "stems" && ! DawJobRequest::testNoStems); }
     // Pure: host loop (ppq) to seconds relative to the capture start.
     static bool loopRegionSeconds (double loopStartPpq, double loopEndPpq, double capStartPpq, double bpm,
                                    double& startS, double& endS);
@@ -2212,6 +2253,12 @@ public:
     // Reference-audio strength (cover_strength), 0..1, default 1. Message thread; persisted in state.
     double getCoverStrength() const;
     void setCoverStrength (double v);
+    // Keep/remove stems selection (slice 1, no editor yet). Message thread; persisted in state.
+    // Op is "keep" (default) or "remove"; names are the ticked stems, in the engine's spelling.
+    juce::String getStemsOp() const;
+    void setStemsOp (const juce::String& op);
+    juce::StringArray getStemNames() const;
+    void setStemNames (const juce::StringArray& names);
     // Last ACE-Step mode (1..3) kept while another backend forces text2music; persisted in state.
     int getAceModeId() const;
     void setAceModeId (int id);
@@ -2246,6 +2293,10 @@ public:
     int getModeId() const;
     void setModeId (int id);
     double getManualBpm() const;
+    // Take editor HOST pill beside Target BPM: on = Target BPM follows the host tempo. Saved in the
+    // plugin state, on by default.
+    bool getTakeHostFollow() const;
+    void setTakeHostFollow (bool on);
     void setManualBpm (double bpm);
 
     // One snapshot of the generate settings (A/B slots and presets).
